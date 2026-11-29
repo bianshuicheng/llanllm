@@ -91,7 +91,7 @@ jobs:
       - name: Place agent installer as master template
         shell: pwsh
         run: |
-          Copy-Item "src-tauri/target/release/bundle/nsis/LLM被控端_0.1.1_x64-setup.exe" "src-tauri/binaries/runtime-master/agent-installer.exe"
+          Copy-Item $env:AGENT_INSTALLER "src-tauri/binaries/runtime-master/agent-installer.exe" -Force
           Get-Item src-tauri/binaries/runtime-master/agent-installer.exe | Select-Object Name, Length
 
       - name: Build master installer
