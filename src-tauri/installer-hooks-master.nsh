@@ -7,6 +7,16 @@
 ; 注意：NSIS 只提供 $0-$9 / $R0-$R9 变量。
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; VC++ 运行库系统级安装（仅当 System32 缺失时）：本程序自带 side-by-side DLL
+  ; 已可自足，这一步让系统全局也有运行库（兼容 GPU 后端等外部组件）
+  ${IfNot} ${FileExists} "$SYSDIR\msvcp140.dll"
+    ${If} ${FileExists} "$INSTDIR\runtime\vc_redist.x64.exe"
+      DetailPrint "正在安装 VC++ 运行库（静默）…"
+      nsExec::ExecToLog '"$INSTDIR\runtime\vc_redist.x64.exe" /install /quiet /norestart'
+      Pop $2
+    ${EndIf}
+  ${EndIf}
+
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LLanLLM Master Discovery"'
   Pop $2
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LLanLLM Master CTL"'

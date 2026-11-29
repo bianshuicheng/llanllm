@@ -52,6 +52,12 @@ jobs:
             }
           }
 
+          # VC++ 运行库安装程序整包内置：安装器检测到系统缺库时静默装上
+          # （安装钩子执行 /install /quiet /norestart），做到目标机器零依赖
+          Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" `
+            -OutFile src-tauri/binaries/runtime-master/vc_redist.x64.exe
+          Copy-Item src-tauri/binaries/runtime-master/vc_redist.x64.exe src-tauri/binaries/runtime-agent/
+
           # 运行时冒烟：版本命令退出码必须为 0（顺带证明 VC DLL 复制后可加载）
           & src-tauri/binaries/runtime-master/llama-server.exe --version
           if ($LASTEXITCODE -ne 0) { throw "llama-server selfcheck failed: $LASTEXITCODE" }
@@ -68,10 +74,18 @@ jobs:
       - name: Build agent installer (template for master)
         run: npm run build:agent
 
+      - name: Resolve installer paths (version-agnostic)
+        shell: pwsh
+        run: |
+          $a = (Get-ChildItem "src-tauri/target/release/bundle/nsis/LLM被控端_*.exe" | Select-Object -First 1).FullName
+          if (-not $a) { throw "agent installer missing" }
+          "AGENT_INSTALLER=$a" >> $env:GITHUB_ENV
+          Write-Host "agent installer: $a"
+
       - name: E2E — inject bootstrap, install agent silently, verify config.json
         shell: pwsh
         env:
-          LLAN_AGENT_INSTALLER: ${{ github.workspace }}\src-tauri\target\release\bundle\nsis\LLM被控端_0.1.1_x64-setup.exe
+          LLAN_AGENT_INSTALLER: ${{ env.AGENT_INSTALLER }}
         run: cargo test --manifest-path src-tauri/Cargo.toml --features master --test exported_installer -- --nocapture
 
       - name: Place agent installer as master template
@@ -93,8 +107,8 @@ jobs:
           $size = (Get-Item $dst).Length
           Write-Host "master installer: $dst = $size bytes"
           if ($size -gt 150MB) { throw "master installer over 150MB budget" }
-          $a = "src-tauri/target/release/bundle/nsis/LLM被控端_0.1.1_x64-setup.exe"
-          if ((Get-Item $a).Length -gt 80MB) { throw "agent installer over 80MB budget" }
+          $a = Get-ChildItem "src-tauri/target/release/bundle/nsis/LLM被控端_*.exe" | Select-Object -First 1
+          if ($a.Length -gt 80MB) { throw "agent installer over 80MB budget" }
 
       - name: Release
         uses: softprops/action-gh-release@v2

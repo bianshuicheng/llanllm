@@ -76,3 +76,13 @@
    - 防火墙规则只写 private,domain → 改为 **profile=any**（全部网络类型；入站限本网段/主控 IP 补偿）
    - 提权脚本路径空格 bug、多网卡广播/导出 IP 取错网卡、运行时缺依赖无提示（现启动自检给中文原因）→ 均修复
 4. CI 交付：GitHub Actions tag 触发，云端构建（本机不装工具链）+ 真实安装器 E2E（注入→静默安装→验证钩子→卸载清理）→ Release 仅含主控安装包
+
+### 追加 #5（2026-11-30，依赖彻底集成）
+
+> 原文：被控端报「llama.cpp 运行时不可用：缺少 llama-server.exe」……尽可能集成所有东西或者这个 C++ 去适配新版本的。
+
+**采纳情况：**
+
+1. 报警是**假警报**：被控端只需要 ggml-rpc-server.exe，但自检不分角色地误检 llama-server.exe（v0.1.1 bug）→ v0.1.2 修复为按角色检查（被控：rpc-server + VC 库在位；主控：llama-server 真实冒烟 + rpc 后端 DLL 检查）✅
+2. **VC++ 运行库安装程序整包内置**（vc_redist.x64.exe，官方 aka.ms 下载）：NSIS 安装钩子检测到 System32 缺 `msvcp140.dll` 时静默安装——目标机器彻底零依赖 ✅
+3. 安装器路径改版本无关通配，杜绝以后改版本号漏改 CI ✅

@@ -104,48 +104,107 @@ pub fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// llama.cpp 运行时自检：检查 llama-server / ggml-rpc-server 是否在位，
-/// 并用 `llama-server --version`（退出码 0，不需要 VC 弹窗）验证可执行。
-/// 干净机器缺 VC++ 运行库时 Windows 加载器启动失败，会在这里被明确指出。
+/// llama.cpp 运行时自检（按角色）：
+/// - **被控端只需要 ggml-rpc-server.exe；主控端只需要 llama-server.exe**
+///   （v0.1.2 前被控端误检 llama-server，导致已装好的被控端假报"运行时不可用"）
+/// - 先查 VC++ 运行库（自带 side-by-side DLL 或 System32），缺库直接给中文原因；
+///   只有库在位才做真实冒烟——避免缺库时 Windows 弹"找不到 MSVCP140.dll"对话框
 pub fn runtime_selfcheck() -> RuntimeCheck {
-    let dir = crate::common::paths::runtime_dir();
-    let (ls_ok, ls_err) = match &dir {
-        Some(d) => {
-            let exe = d.join("llama-server.exe");
-            if !exe.exists() {
-                (false, Some(format!("缺少 llama-server.exe（{}）", d.display())))
-            } else {
-                match std::process::Command::new(&exe)
-                    .arg("--version")
-                    .creation_flags_hide_window()
-                    .output()
-                {
-                    Ok(out) if out.status.success() => (true, None),
-                    Ok(out) => (
-                        false,
-                        Some(format!(
-                            "llama-server 启动失败（{}）。通常缺 VC++ 运行库，可安装 \
-                             Microsoft Visual C++ 2015-2022 Redistributable 后重试。",
-                            out.status.code().unwrap_or(-1)
-                        )),
+    let is_agent = crate::common::paths::ROLE == "agent";
+    let primary = if is_agent { "ggml-rpc-server.exe" } else { "llama-server.exe" };
+    let mut llama_server = false;
+    let mut rpc_server = false;
+    let Some(d) = crate::common::paths::runtime_dir() else {
+        return RuntimeCheck {
+            ok: false,
+            message: "未找到 llama.cpp 运行时目录（runtime/）".into(),
+            llama_server,
+            rpc_server,
+        };
+    };
+    llama_server = d.join("llama-server.exe").exists();
+    rpc_server = d.join("ggml-rpc-server.exe").exists();
+    if !d.join(primary).exists() {
+        return RuntimeCheck {
+            ok: false,
+            message: format!("缺少 {primary}（{}）", d.display()),
+            llama_server,
+            rpc_server,
+        };
+    }
+
+    // VC++ 运行库：自带（runtime 目录 side-by-side）或系统级均可
+    let vc_bundled = d.join("vcruntime140.dll").exists()
+        && d.join("vcruntime140_1.dll").exists()
+        && d.join("msvcp140.dll").exists();
+    if !vc_bundled && !system32_vc_present() {
+        return RuntimeCheck {
+            ok: false,
+            message: "缺 VC++ 运行库（MSVCP140/VCRUNTIME140）。\
+                      安装 Microsoft Visual C++ 2015-2022 Redistributable (x64) 后重启程序即可；\
+                      或重新安装最新版安装包（已内置运行库与自动安装）。"
+                .into(),
+            llama_server,
+            rpc_server,
+        };
+    }
+
+    // 主控端做真实冒烟（--version 退出码 0）；被控端 rpc-server 一启动就监听端口，
+    // 无法无副作用地冒烟——存在性 + VC 库检查已足够，真实错误由启动日志给出
+    if !is_agent {
+        let exe = d.join("llama-server.exe");
+        match std::process::Command::new(&exe)
+            .arg("--version")
+            .creation_flags_hide_window()
+            .output()
+        {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                return RuntimeCheck {
+                    ok: false,
+                    message: format!(
+                        "llama-server 启动失败（{}）。请重装最新版主控台；或安装 \
+                         Microsoft Visual C++ 2015-2022 Redistributable (x64) 后重试。",
+                        out.status.code().unwrap_or(-1)
                     ),
-                    Err(e) => (false, Some(format!("llama-server 无法启动：{e}"))),
+                    llama_server,
+                    rpc_server,
+                }
+            }
+            Err(e) => {
+                return RuntimeCheck {
+                    ok: false,
+                    message: format!("llama-server 无法启动：{e}"),
+                    llama_server,
+                    rpc_server,
                 }
             }
         }
-        None => (false, Some("未找到 llama.cpp 运行时目录（runtime/）".into())),
-    };
-    let rpc_ok = dir
-        .map(|d| d.join("ggml-rpc-server.exe").exists())
-        .unwrap_or(false);
+        if !d.join("ggml-rpc.dll").exists() {
+            // --rpc 分布式依赖它；缺失只降级（单机推理仍可用）
+            return RuntimeCheck {
+                ok: true,
+                message: "运行时就绪（缺 ggml-rpc.dll，分布式模式不可用）".into(),
+                llama_server,
+                rpc_server,
+            };
+        }
+    }
+    RuntimeCheck { ok: true, message: "运行时就绪".into(), llama_server, rpc_server }
+}
 
-    let ok = ls_ok && rpc_ok;
-    let message = if ok {
-        "运行时就绪".into()
-    } else {
-        ls_err.unwrap_or_else(|| "缺少 ggml-rpc-server.exe".into())
-    };
-    RuntimeCheck { ok, message, llama_server: ls_ok, rpc_server: rpc_ok }
+/// System32 里是否已有 VC++ 运行库（机器上装过任何 VC++ 2015-2022 组件就有）
+fn system32_vc_present() -> bool {
+    #[cfg(windows)]
+    {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let s32 = std::path::PathBuf::from(root).join("System32");
+        s32.join("vcruntime140.dll").exists() && s32.join("msvcp140.dll").exists()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 /// GPU 信息：优先 nvidia-smi（快），否则 PowerShell CIM（慢，数秒）。
