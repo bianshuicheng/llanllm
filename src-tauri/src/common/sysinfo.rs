@@ -146,11 +146,12 @@ pub fn dxgi_gpus() -> Vec<GpuInfo> {
             Ok(a) => a,
             Err(_) => break,
         };
-        let mut desc = DXGI_ADAPTER_DESC1::default();
-        if unsafe { adapter.GetDesc1(&mut desc) }.is_err() {
-            continue;
-        }
-        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 != 0 {
+        // windows 0.62：GetDesc1 无参、返回 Result<DESC1>
+        let desc = match unsafe { adapter.GetDesc1() } {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
             continue; // Microsoft Basic Render Driver 等软件适配器
         }
         let name = String::from_utf16_lossy(&desc.Description)
@@ -160,8 +161,9 @@ pub fn dxgi_gpus() -> Vec<GpuInfo> {
         if name.is_empty() {
             continue;
         }
-        let dedicated_mb = desc.DedicatedVideoMemory / 1048576;
-        let shared_mb = desc.SharedSystemMemory / 1048576;
+        // DedicatedVideoMemory/SharedSystemMemory 在 windows 0.62 里是 usize
+        let dedicated_mb = desc.DedicatedVideoMemory as u64 / 1048576;
+        let shared_mb = desc.SharedSystemMemory as u64 / 1048576;
         let vendor = desc.VendorId;
         let kind = if vendor == 0x10DE {
             "dedicated" // NVIDIA 全部按独显处理
