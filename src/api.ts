@@ -6,6 +6,7 @@ import type {
   LlamaStatus,
   MasterInfo,
   ModelRow,
+  NodeProgress,
   NodeView,
   PinInfo,
 } from "./types";
@@ -39,6 +40,7 @@ export const api = {
     invoke<LlamaStatus>("llama_start", { modelId, ctxSize, ngl, port }),
   llamaStop: () => invoke<LlamaStatus>("llama_stop"),
   llamaStatus: () => invoke<LlamaStatus>("llama_status"),
+  llamaNodesProgress: () => invoke<NodeProgress[]>("llama_nodes_progress"),
   nodeRequest: (nodeId: string, method: string, params: object) =>
     invoke<unknown>("node_request", { nodeId, method, params }),
   clearNodeCache: (nodeId: string) => invoke<string>("clear_node_cache", { nodeId }),

@@ -15,6 +15,16 @@ pub struct NodeInfo {
     pub gpu: Option<String>,
     pub vram_total_mb: Option<u64>,
     pub vram_free_mb: Option<u64>,
+    /// "dedicated" | "integrated"（核显）
+    pub gpu_kind: Option<String>,
+    pub vram_shared_mb: Option<u64>,
+    pub gpu_util_pct: Option<u32>,
+    pub gpu_mem_used_mb: Option<u64>,
+    pub cpu_pct: Option<f32>,
+    pub mem_used_mb: Option<u64>,
+    pub mem_total_mb: Option<u64>,
+    pub net_rx_bps: Option<u64>,
+    pub net_tx_bps: Option<u64>,
     pub version: String,
     pub rpc_port: u16,
     pub ctl_port: u16,
@@ -37,6 +47,15 @@ pub struct NodeView {
     pub gpu: Option<String>,
     pub vram_total_mb: Option<u64>,
     pub vram_free_mb: Option<u64>,
+    pub gpu_kind: Option<String>,
+    pub vram_shared_mb: Option<u64>,
+    pub gpu_util_pct: Option<u32>,
+    pub gpu_mem_used_mb: Option<u64>,
+    pub cpu_pct: Option<f32>,
+    pub mem_used_mb: Option<u64>,
+    pub mem_total_mb: Option<u64>,
+    pub net_rx_bps: Option<u64>,
+    pub net_tx_bps: Option<u64>,
     pub version: String,
     pub online: bool,
     pub paired: bool,
@@ -65,10 +84,18 @@ pub struct LlamaProc {
     pub started_at: Instant,
     pub model_path: String,
     pub model_name: String,
+    pub model_size: u64,
     pub port: u16,
     pub ctx_size: u32,
     pub ngl: i32,
     pub rpc_targets: Vec<String>,
+}
+
+/// 模型加载进度（阶段式：权重分发无逐字节进度，按日志里程碑 + 时间估算）
+#[derive(Debug, Clone, Serialize)]
+pub struct LlamaProgress {
+    pub phase: String,
+    pub percent: u32,
 }
 
 #[derive(Serialize, Clone)]
@@ -84,6 +111,11 @@ pub struct LlamaStatusView {
     pub logs: Vec<String>,
     /// 前端聊天/健康探测地址
     pub base_url: String,
+    /// 加载进度（未运行为 null）
+    pub progress: Option<LlamaProgress>,
+    /// /health 探测通过 → 内置聊天窗可对话
+    pub chat_ready: bool,
+    pub model_size: Option<u64>,
 }
 
 pub struct AppState {
@@ -97,6 +129,8 @@ pub struct AppState {
     pub ctl_sessions: Mutex<HashMap<String, Arc<crate::master::ctl_server::CtlSession>>>,
     pub llama: Mutex<Option<LlamaProc>>,
     pub llama_logs: Mutex<Vec<String>>,
+    /// /health 探测通过（模型加载完成、可对话）
+    pub llama_ready: std::sync::atomic::AtomicBool,
     pub models_dir_override: Mutex<Option<PathBuf>>,
     pub hf: Arc<crate::master::hf::HfState>,
 }
@@ -121,6 +155,7 @@ impl AppState {
             ctl_sessions: Mutex::new(HashMap::new()),
             llama: Mutex::new(None),
             llama_logs: Mutex::new(Vec::new()),
+            llama_ready: std::sync::atomic::AtomicBool::new(false),
             models_dir_override: Mutex::new(models_dir.map(PathBuf::from)),
             hf: Arc::new(crate::master::hf::HfState::new()),
         }
@@ -166,6 +201,15 @@ impl AppState {
                 gpu: n.info.gpu.clone(),
                 vram_total_mb: n.info.vram_total_mb,
                 vram_free_mb: n.info.vram_free_mb,
+                gpu_kind: n.info.gpu_kind.clone(),
+                vram_shared_mb: n.info.vram_shared_mb,
+                gpu_util_pct: n.info.gpu_util_pct,
+                gpu_mem_used_mb: n.info.gpu_mem_used_mb,
+                cpu_pct: n.info.cpu_pct,
+                mem_used_mb: n.info.mem_used_mb,
+                mem_total_mb: n.info.mem_total_mb,
+                net_rx_bps: n.info.net_rx_bps,
+                net_tx_bps: n.info.net_tx_bps,
                 version: n.info.version.clone(),
                 online: n.last_seen.elapsed() < Duration::from_secs(7),
                 paired: n.paired,
@@ -182,10 +226,11 @@ impl AppState {
     }
 
     pub fn llama_status(&self) -> LlamaStatusView {
-        let guard = self.llama.lock().unwrap();
+        use std::sync::atomic::Ordering;
+        let ready = self.llama_ready.load(Ordering::Relaxed);
         let logs = self.llama_logs.lock().unwrap().clone();
-        match guard.as_ref() {
-            Some(p) => LlamaStatusView {
+        match self.llama.try_lock() {
+            Ok(Some(p)) => LlamaStatusView {
                 running: true,
                 port: p.port,
                 model_name: Some(p.model_name.clone()),
@@ -194,10 +239,12 @@ impl AppState {
                 ctx_size: Some(p.ctx_size),
                 ngl: Some(p.ngl),
                 rpc_targets: p.rpc_targets.clone(),
-                logs,
+                progress: Some(Self::progress_from(&logs, ready, p.started_at)),
+                chat_ready: ready,
+                model_size: Some(p.model_size),
                 base_url: format!("http://127.0.0.1:{}", p.port),
             },
-            None => LlamaStatusView {
+            _ => LlamaStatusView {
                 running: false,
                 port: crate::common::protocol::LLAMA_PORT_DEFAULT,
                 model_name: None,
@@ -207,8 +254,41 @@ impl AppState {
                 ngl: None,
                 rpc_targets: vec![],
                 logs,
-                base_url: format!("http://127.0.0.1:{}", crate::common::protocol::LLAMA_PORT_DEFAULT),
+                progress: None,
+                chat_ready: false,
+                model_size: None,
+                base_url: format!(
+                    "http://127.0.0.1:{}",
+                    crate::common::protocol::LLAMA_PORT_DEFAULT
+                ),
             },
+        }
+    }
+
+    /// 从日志里程碑 + 运行时长估算加载进度。
+    /// 权重经 RPC 分发到各节点时 llama.cpp 不输出逐字节进度，
+    /// 用阶段式进度（启动→加载→预热→可对话）+ 加载段线性爬升近似。
+    fn progress_from(logs: &[String], ready: bool, started_at: Instant) -> LlamaProgress {
+        if ready {
+            return LlamaProgress { phase: "可对话".into(), percent: 100 };
+        }
+        // 从最新往回找里程碑（日志为追加式，最新状态决定阶段）
+        let recent = logs.iter().rev().take(400).collect::<Vec<_>>().join("\n");
+        let elapsed = started_at.elapsed().as_secs();
+        if recent.contains("listening") {
+            return LlamaProgress { phase: "预热中（服务已监听）".into(), percent: 92 };
+        }
+        if recent.contains("load_tensors") || recent.contains("rpc") {
+            // 权重分发段：30% 起步，随时间爬升到 85%（不精确但趋势正确）
+            let pct = (30 + (elapsed * 3).min(55)) as u32;
+            return LlamaProgress {
+                phase: "加载模型 · 向节点分发权重".into(),
+                percent: pct,
+            };
+        }
+        LlamaProgress {
+            phase: "启动 llama-server".into(),
+            percent: if elapsed > 3 { 15 } else { 8 },
         }
     }
 

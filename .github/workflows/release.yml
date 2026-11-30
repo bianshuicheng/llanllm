@@ -26,19 +26,21 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Download llama.cpp runtime (pinned b12318, CPU x64)
+      - name: Download llama.cpp runtime (pinned b12318, Vulkan x64)
         shell: pwsh
         run: |
           $tag = "b12318"
-          $url = "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-win-cpu-x64.zip"
+          # Vulkan 构建：NVIDIA / AMD / Intel 核显统一支持（v0.1.2 及以前是 CPU 包，
+          # 即使有 N 卡也只能跑 CPU —— 用户实测发现的根因）。含全部 CPU 变体 DLL 兜底。
+          $url = "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-win-vulkan-x64.zip"
           Invoke-WebRequest -Uri $url -OutFile llama.zip
           Expand-Archive llama.zip -DestinationPath staging
           New-Item -ItemType Directory -Force -Path src-tauri/binaries/runtime-master, src-tauri/binaries/runtime-agent | Out-Null
 
-          # 主控：llama-server + 依赖链 + RPC 客户端后端 + 被控安装器模板（随后放入）
-          $master = "llama-server.exe","llama-server-impl.dll","llama-common.dll","llama.dll","mtmd.dll","ggml-base.dll","ggml.dll","ggml-rpc.dll","libomp.dll","LICENSE-LLVM-OpenMP"
-          # 被控：只需 rpc-server + ggml 后端（rpc-server 动态加载，不需要任何 llama*.dll）
-          $agent  = "ggml-rpc-server.exe","ggml-rpc.dll","ggml-base.dll","ggml.dll","libomp.dll","LICENSE-LLVM-OpenMP"
+          # 主控：llama-server + 依赖链 + RPC 客户端后端 + Vulkan GPU 后端
+          $master = "llama-server.exe","llama-server-impl.dll","llama-common.dll","llama.dll","mtmd.dll","ggml-base.dll","ggml.dll","ggml-rpc.dll","ggml-vulkan.dll","libomp.dll","LICENSE-LLVM-OpenMP"
+          # 被控：rpc-server + ggml 后端（含 Vulkan，动态加载）
+          $agent  = "ggml-rpc-server.exe","ggml-rpc.dll","ggml-base.dll","ggml.dll","ggml-vulkan.dll","libomp.dll","LICENSE-LLVM-OpenMP"
           foreach ($f in $master) { Copy-Item "staging/$f" "src-tauri/binaries/runtime-master/" }
           foreach ($f in $agent)  { Copy-Item "staging/$f" "src-tauri/binaries/runtime-agent/" }
           Copy-Item staging/ggml-cpu-*.dll src-tauri/binaries/runtime-master/
@@ -61,7 +63,8 @@ jobs:
           # 运行时冒烟：版本命令退出码必须为 0（顺带证明 VC DLL 复制后可加载）
           & src-tauri/binaries/runtime-master/llama-server.exe --version
           if ($LASTEXITCODE -ne 0) { throw "llama-server selfcheck failed: $LASTEXITCODE" }
-          Write-Host "llama.cpp runtime ready ($tag)"
+          if (-not (Test-Path "src-tauri/binaries/runtime-agent/ggml-vulkan.dll")) { throw "vulkan backend missing in agent runtime" }
+          Write-Host "llama.cpp runtime ready ($tag, vulkan)"
 
       - name: Install frontend deps
         run: npm ci

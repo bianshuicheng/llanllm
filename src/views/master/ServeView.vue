@@ -1,8 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { ElMessage } from "element-plus";
-import { api, listenEvent } from "../../api";
-import { fmtUptime, type LlamaStatus, type ModelRow, type NodeView } from "../../types";
+import { api } from "../../api";
+import {
+  fmtBps,
+  fmtUptime,
+  type LlamaStatus,
+  type ModelRow,
+  type NodeProgress,
+  type NodeView,
+} from "../../types";
 
 const models = ref<ModelRow[]>([]);
 const nodes = ref<NodeView[]>([]);
@@ -11,20 +18,37 @@ const ctxSize = ref(4096);
 const ngl = ref(99);
 const port = ref(8080);
 const status = ref<LlamaStatus | null>(null);
-const logBox = ref<HTMLElement | null>(null);
 
-// 聊天
+// 加载进度
+const nodeProgress = ref<NodeProgress[]>([]);
+
+// 思考控制
+const thinkingEnabled = ref(true);
+const thinkingBudget = ref(0); // 0 = 不限制
+const budgetOptions = [
+  { label: "不限制（思考到自然结束）", value: 0 },
+  { label: "短思考（1024 tokens）", value: 1024 },
+  { label: "中思考（4096 tokens）", value: 4096 },
+  { label: "长思考（8192 tokens）", value: 8192 },
+  { label: "超长思考（16384 tokens）", value: 16384 },
+];
+
+// 聊天（流式）：status = 空闲 | thinking | outputting
 interface ChatMsg {
   role: "user" | "assistant" | "error";
   content: string;
+  reasoning?: string;
+  done?: boolean;
 }
 const chat = ref<ChatMsg[]>([]);
 const chatInput = ref("");
 const chatting = ref(false);
+const chatPhase = ref<"" | "thinking" | "outputting">("");
+let abortController: AbortController | null = null;
 
-const onlinePairedNodes = computed(() =>
-  nodes.value.filter((n) => n.paired && n.online),
-);
+const chatReady = computed(() => !!status.value?.chat_ready);
+const loadingPhase = computed(() => status.value?.progress ?? null);
+const onlinePairedNodes = computed(() => nodes.value.filter((n) => n.paired && n.online));
 
 async function refresh() {
   try {
@@ -40,6 +64,18 @@ async function refresh() {
   }
 }
 
+async function pollNodeProgress() {
+  if (!status.value?.running || status.value.chat_ready) {
+    nodeProgress.value = [];
+    return;
+  }
+  try {
+    nodeProgress.value = await api.llamaNodesProgress();
+  } catch {
+    nodeProgress.value = [];
+  }
+}
+
 async function start() {
   if (!selectedModel.value) {
     ElMessage.warning("请先选择模型（需状态为「可用」）");
@@ -48,6 +84,7 @@ async function start() {
   try {
     status.value = await api.llamaStart(selectedModel.value, ctxSize.value, ngl.value, port.value);
     chat.value = [];
+    nodeProgress.value = [];
     ElMessage.success("推理服务已启动，正在加载模型…");
   } catch (e) {
     ElMessage.error(String(e));
@@ -57,57 +94,149 @@ async function start() {
 async function stop() {
   try {
     status.value = await api.llamaStop();
+    nodeProgress.value = [];
     ElMessage.success("已停止");
   } catch (e) {
     ElMessage.error(String(e));
   }
 }
 
+function chatTemplateKwargs(): Record<string, unknown> | null {
+  if (!thinkingEnabled.value) return { enable_thinking: false };
+  if (thinkingBudget.value > 0) return { enable_thinking: true, thinking_budget: thinkingBudget.value };
+  return { enable_thinking: true };
+}
+
+function historyPayload() {
+  // 只传已完成的轮次（user + assistant 正文），思考内容不回传
+  return chat.value
+    .filter((m) => m.role === "user" || (m.role === "assistant" && m.done))
+    .map((m) => ({ role: m.role as string, content: m.content }));
+}
+
 async function sendChat() {
   const text = chatInput.value.trim();
-  if (!text || chatting.value || !status.value?.running) return;
+  if (!text || chatting.value || !chatReady.value) return;
   chatInput.value = "";
   chat.value.push({ role: "user", content: text });
+  const reply: ChatMsg = { role: "assistant", content: "", reasoning: "", done: false };
+  chat.value.push(reply);
   chatting.value = true;
+  chatPhase.value = "thinking";
+  abortController = new AbortController();
   await nextTick(scrollBottom);
 
+  const body: Record<string, unknown> = {
+    messages: [...historyPayload()],
+    max_tokens: 4096,
+    temperature: 0.7,
+    stream: true,
+  };
+  const kwargs = chatTemplateKwargs();
+  if (kwargs) body.chat_template_kwargs = kwargs;
+
   try {
-    const resp = await fetch(`${status.value.base_url}/v1/chat/completions`, {
+    const resp = await fetch(`${status.value!.base_url}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        messages: [{ role: "user", content: text }],
-        max_tokens: 512,
-        temperature: 0.7,
-      }),
+      body: JSON.stringify(body),
+      signal: abortController.signal,
     });
-    if (!resp.ok) {
-      const t = await resp.text();
+    if (!resp.ok || !resp.body) {
+      // 思考参数不被当前模型支持时降级重试一次
+      if (kwargs && (resp.status === 400 || resp.status === 500)) {
+        delete body.chat_template_kwargs;
+        thinkingEnabled.value = true;
+        thinkingBudget.value = 0;
+        ElMessage.warning("当前模型不支持思考参数，已按默认方式重试");
+        chat.value.pop();
+        chatInput.value = text;
+        chatting.value = false;
+        chatPhase.value = "";
+        return;
+      }
+      const t = await resp.text().catch(() => "");
       throw new Error(`HTTP ${resp.status}：${t.slice(0, 300)}`);
     }
-    const data = await resp.json();
-    const content = data?.choices?.[0]?.message?.content ?? "(空响应)";
-    chat.value.push({ role: "assistant", content });
-  } catch (e) {
-    const msg = String(e);
-    chat.value.push({
-      role: "error",
-      content: msg.includes("Failed to fetch") || msg.includes("fetch")
-        ? "无法连接推理服务：可能模型仍在加载中，请等日志出现 listening 后重试。"
-        : msg,
-    });
+
+    // 解析 SSE 流
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        const t = line.trim();
+        if (!t.startsWith("data:")) continue;
+        const payload = t.slice(5).trim();
+        if (payload === "[DONE]") continue;
+        let j: any;
+        try {
+          j = JSON.parse(payload);
+        } catch {
+          continue;
+        }
+        const delta = j?.choices?.[0]?.delta ?? {};
+        if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+          reply.reasoning += delta.reasoning_content;
+          chatPhase.value = "thinking";
+        }
+        if (typeof delta.content === "string" && delta.content) {
+          reply.content += delta.content;
+          chatPhase.value = "outputting";
+        }
+        scrollBottom();
+      }
+    }
+    reply.done = true;
+    if (!reply.content && !reply.reasoning) reply.content = "(空响应)";
+  } catch (e: any) {
+    reply.done = true;
+    if (e?.name === "AbortError") {
+      reply.content += "\n（已停止生成）";
+    } else {
+      const msg = String(e);
+      chat.value.push({
+        role: "error",
+        content: msg.includes("fetch") || msg.includes("Failed")
+          ? "无法连接推理服务：请确认状态为「可对话」后重试。"
+          : msg,
+      });
+    }
   } finally {
     chatting.value = false;
+    chatPhase.value = "";
+    abortController = null;
     await nextTick(scrollBottom);
   }
 }
 
-function scrollBottom() {
-  if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight;
+function stopGeneration() {
+  abortController?.abort();
 }
 
+function clearChat() {
+  if (chatting.value) stopGeneration();
+  chat.value = [];
+}
+
+function scrollBottom() {
+  const box = document.getElementById("chat-box");
+  if (box) box.scrollTop = box.scrollHeight;
+}
+
+const phaseText = computed(() => {
+  if (!chatting.value) return "";
+  return chatPhase.value === "thinking"
+    ? "思考中…（可随时停止）"
+    : "输出中…";
+});
+
 let pollTimer: number | undefined;
-let unlisteners: Array<() => void> = [];
 
 onMounted(async () => {
   await refresh();
@@ -117,17 +246,14 @@ onMounted(async () => {
     } catch {
       /* ignore */
     }
-    await nextTick(() => {
-      const box = document.getElementById("llama-log-panel");
-      if (box) box.scrollTop = box.scrollHeight;
-    });
+    pollNodeProgress();
+    const logBox = document.getElementById("llama-log-panel");
+    if (logBox) logBox.scrollTop = logBox.scrollHeight;
   }, 1500);
-  unlisteners.push(await listenEvent<string>("llama-log", () => {}));
 });
 
 onUnmounted(() => {
   if (pollTimer) window.clearInterval(pollTimer);
-  unlisteners.forEach((u) => u());
 });
 </script>
 
@@ -139,11 +265,22 @@ onUnmounted(() => {
           <template #header>
             <div class="card-head">
               <span>推理服务控制</span>
-              <el-tag :type="status?.running ? 'success' : 'info'">
-                {{ status?.running ? "运行中" : "未运行" }}
+              <el-tag v-if="chatReady" type="success">可对话</el-tag>
+              <el-tag v-else-if="status?.running" type="warning">
+                {{ loadingPhase?.phase || "加载中" }} {{ loadingPhase?.percent ?? 0 }}%
               </el-tag>
+              <el-tag v-else type="info">未运行</el-tag>
             </div>
           </template>
+
+          <el-progress
+            v-if="status?.running && !chatReady && loadingPhase"
+            :percentage="loadingPhase.percent"
+            :stroke-width="14"
+            striped
+            striped-flow
+            style="margin-bottom: 14px"
+          />
 
           <el-form label-width="110px" label-position="left">
             <el-form-item label="模型">
@@ -167,6 +304,25 @@ onUnmounted(() => {
             <el-form-item label="服务端口">
               <el-input-number v-model="port" :min="1024" :max="65535" />
             </el-form-item>
+            <el-form-item label="思考模式">
+              <div class="thinking-row">
+                <el-switch v-model="thinkingEnabled" active-text="开启思考" />
+                <el-select
+                  v-model="thinkingBudget"
+                  :disabled="!thinkingEnabled"
+                  style="width: 240px"
+                  size="small"
+                >
+                  <el-option
+                    v-for="o in budgetOptions"
+                    :key="o.value"
+                    :label="o.label"
+                    :value="o.value"
+                  />
+                </el-select>
+              </div>
+              <span class="hint">对思考型模型生效（如 Qwen3 / Gemma 思考版）；不支持时自动回退默认行为</span>
+            </el-form-item>
           </el-form>
 
           <div class="actions">
@@ -176,6 +332,7 @@ onUnmounted(() => {
             <el-button type="danger" :disabled="!status?.running" @click="stop">
               停止服务
             </el-button>
+            <el-button :disabled="!chatReady" @click="clearChat">清空对话</el-button>
           </div>
 
           <el-descriptions
@@ -198,6 +355,26 @@ onUnmounted(() => {
               {{ status.rpc_targets.length ? status.rpc_targets.join(", ") : "仅本机" }}
             </el-descriptions-item>
           </el-descriptions>
+
+          <!-- 各节点加载进度 -->
+          <div v-if="status?.running && status.rpc_targets.length" style="margin-top: 14px">
+            <div class="card-head" style="margin-bottom: 8px">
+              <span class="hint">各节点权重接收进度</span>
+              <el-tag size="small" :type="chatReady ? 'success' : 'warning'">
+                {{ chatReady ? "全部就绪" : "分发中" }}
+              </el-tag>
+            </div>
+            <div v-for="n in nodeProgress" :key="n.id" class="node-progress-row">
+              <span class="node-progress-name">{{ n.hostname }}</span>
+              <el-progress
+                :percentage="n.pct ?? 0"
+                :stroke-width="10"
+                :status="chatReady ? 'success' : undefined"
+                style="flex: 1"
+              />
+            </div>
+            <div v-if="!nodeProgress.length" class="hint">正在收集节点进度…</div>
+          </div>
         </el-card>
       </el-col>
 
@@ -206,27 +383,42 @@ onUnmounted(() => {
           <template #header>
             <div class="card-head">
               <span>测试对话</span>
-              <span class="hint">调用本机 {{ status?.base_url }}/v1 验证可用</span>
+              <span v-if="phaseText" class="phase-text">
+                <el-icon class="is-loading" style="vertical-align: -2px"><i /></el-icon>
+                {{ phaseText }}
+              </span>
+              <span v-else class="hint">调用本机 {{ status?.base_url }}/v1 验证可用</span>
             </div>
           </template>
-          <div class="chat-box" ref="chatBox">
+          <div id="chat-box" class="chat-box">
             <div v-if="!chat.length" class="chat-msg assistant">
-              启动推理服务后，在这里输入内容测试模型是否能正常出字。
+              服务状态变为「可对话」后，在这里输入内容测试。
             </div>
             <div v-for="(m, i) in chat" :key="i" :class="['chat-msg', m.role]">
-              {{ m.content }}
+              <details v-if="m.reasoning" class="reasoning" :open="!m.done">
+                <summary>思考过程（{{ m.reasoning.length }} 字）</summary>
+                <div class="reasoning-body">{{ m.reasoning }}</div>
+              </details>
+              <template v-if="m.content || m.done || !m.reasoning">{{ m.content }}<span v-if="!m.done && !chatPhase" class="cursor">▌</span></template>
+              <span v-else-if="!m.done" class="cursor">▌</span>
             </div>
           </div>
           <div style="display: flex; gap: 8px">
             <el-input
               v-model="chatInput"
               placeholder="输入测试内容…"
-              :disabled="!status?.running || chatting"
+              :disabled="!chatReady || chatting"
               @keyup.enter="sendChat"
             />
-            <el-button type="primary" :loading="chatting" :disabled="!status?.running" @click="sendChat">
+            <el-button
+              v-if="!chatting"
+              type="primary"
+              :disabled="!chatReady"
+              @click="sendChat"
+            >
               发送
             </el-button>
+            <el-button v-else type="danger" plain @click="stopGeneration">停止</el-button>
           </div>
         </el-card>
       </el-col>
@@ -236,7 +428,7 @@ onUnmounted(() => {
       <template #header>
         <div class="card-head">
           <span>llama-server 实时日志</span>
-          <span class="hint">分布式层分配信息会出现在这里（ndevices / tensor 分配行）</span>
+          <span class="hint">分布式层分配信息会出现在这里</span>
         </div>
       </template>
       <div id="llama-log-panel" class="log-panel" style="height: 300px">
@@ -251,6 +443,7 @@ onUnmounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
 }
 .hint {
   color: var(--el-text-color-secondary);
@@ -260,5 +453,52 @@ onUnmounted(() => {
 .actions {
   display: flex;
   gap: 10px;
+}
+.thinking-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  width: 100%;
+}
+.node-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.node-progress-name {
+  width: 130px;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phase-text {
+  color: var(--el-color-primary);
+  font-size: 12px;
+}
+.reasoning {
+  margin: 4px 0;
+  font-size: 12px;
+}
+.reasoning summary {
+  cursor: pointer;
+  color: var(--el-text-color-secondary);
+}
+.reasoning-body {
+  white-space: pre-wrap;
+  color: var(--el-text-color-secondary);
+  border-left: 2px solid var(--el-border-color);
+  padding-left: 8px;
+  margin: 6px 0;
+}
+.cursor {
+  display: inline-block;
+  animation: blink 1s step-start infinite;
+  color: var(--el-color-primary);
+}
+@keyframes blink {
+  50% { opacity: 0; }
 }
 </style>

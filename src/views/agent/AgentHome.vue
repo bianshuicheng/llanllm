@@ -147,10 +147,20 @@ onUnmounted(() => {
         <template #header>运行状态</template>
         <el-descriptions :column="2" size="small" border>
           <el-descriptions-item label="主控">{{ st.master_name }}（{{ st.master_ip }}）</el-descriptions-item>
-          <el-descriptions-item label="GPU">{{ st.gpu || "未检测到" }}</el-descriptions-item>
+          <el-descriptions-item label="GPU">
+            {{ st.gpu || "未检测到" }}
+            <el-tag v-if="st.gpu_kind === 'integrated'" size="small" type="info" style="margin-left: 4px">
+              核显（共享内存）
+            </el-tag>
+          </el-descriptions-item>
           <el-descriptions-item label="显存">
-            {{ st.vram_total_mb ? `${st.vram_total_mb} MB` : "-" }}
-            {{ st.vram_free_mb != null ? `（空闲 ${st.vram_free_mb} MB）` : "" }}
+            {{ st.gpu_kind === 'integrated'
+              ? `共享 ${st.vram_shared_mb ?? "-"} MB`
+              : st.vram_total_mb ? `${st.vram_total_mb} MB` : "-" }}
+            {{ st.vram_free_mb != null && st.gpu_kind !== 'integrated' ? `（空闲 ${st.vram_free_mb} MB）` : "" }}
+          </el-descriptions-item>
+          <el-descriptions-item label="GPU 利用率">
+            {{ st.gpu_util_pct != null ? `${st.gpu_util_pct}%` : st.gpu_kind === 'integrated' ? "—（核显无利用率接口）" : "-" }}
           </el-descriptions-item>
           <el-descriptions-item label="本机 IP">{{ st.ips.join(" / ") }}</el-descriptions-item>
           <el-descriptions-item label="rpc-server">

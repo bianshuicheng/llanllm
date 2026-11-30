@@ -89,6 +89,7 @@ pub fn start_llama(
         started_at,
         model_path: model_path.clone(),
         model_name,
+        model_size: md.len(),
         port,
         ctx_size,
         ngl,
@@ -96,6 +97,29 @@ pub fn start_llama(
     };
     *guard = Some(proc);
     drop(guard);
+
+    // 健康探测：/health 通过 → chat_ready=true（前端据此显示「可对话」）
+    {
+        let st = state.clone();
+        let base = format!("http://127.0.0.1:{port}/health");
+        tauri::async_runtime::spawn(async move {
+            use std::sync::atomic::Ordering;
+            let client = reqwest::Client::new();
+            loop {
+                let running = st.llama.lock().unwrap().is_some();
+                if !running {
+                    st.llama_ready.store(false, Ordering::Relaxed);
+                    break;
+                }
+                if let Ok(resp) = client.get(&base).send().await {
+                    if resp.status().is_success() {
+                        st.llama_ready.store(true, Ordering::Relaxed);
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
 
     // 捕获 stdout/stderr → 日志
     read_pipes(app.clone(), state.clone());
@@ -129,6 +153,9 @@ pub fn start_llama(
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
+        state2
+            .llama_ready
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         push_log(&state2, &app2, exit_info);
         app2.emit("llama-status", state2.llama_status()).ok();
     });
@@ -138,6 +165,8 @@ pub fn start_llama(
 }
 
 pub fn stop_llama(state: &Arc<AppState>) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    state.llama_ready.store(false, Ordering::Relaxed);
     let mut guard = state.llama.lock().unwrap();
     if let Some(p) = guard.as_mut() {
         p.child.start_kill().map_err(|e| format!("停止失败: {e}"))?;

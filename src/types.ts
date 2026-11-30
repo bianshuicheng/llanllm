@@ -6,11 +6,26 @@ export interface NodeView {
   gpu: string | null;
   vram_total_mb: number | null;
   vram_free_mb: number | null;
+  gpu_kind: "dedicated" | "integrated" | null;
+  vram_shared_mb: number | null;
+  gpu_util_pct: number | null;
+  gpu_mem_used_mb: number | null;
+  cpu_pct: number | null;
+  mem_used_mb: number | null;
+  mem_total_mb: number | null;
+  net_rx_bps: number | null;
+  net_tx_bps: number | null;
   version: string;
   online: boolean;
   paired: boolean;
   ctl_port: number;
   rpc_port: number;
+}
+
+export interface NodeProgress {
+  id: string;
+  hostname: string;
+  pct: number | null;
 }
 
 export interface ModelRow {
@@ -26,6 +41,11 @@ export interface ModelRow {
   status: string; // ok | missing | size_mismatch | unknown
 }
 
+export interface LlamaProgress {
+  phase: string;
+  percent: number;
+}
+
 export interface LlamaStatus {
   running: boolean;
   port: number;
@@ -37,6 +57,16 @@ export interface LlamaStatus {
   rpc_targets: string[];
   logs: string[];
   base_url: string;
+  progress: LlamaProgress | null;
+  chat_ready: boolean;
+  model_size: number | null;
+}
+
+export interface SelfMetrics {
+  cpu_pct: number;
+  mem_used_mb: number;
+  mem_total_mb: number;
+  gpu: { name: string | null; kind: string | null; vram_total_mb: number | null };
 }
 
 export interface MasterInfo {
@@ -49,6 +79,7 @@ export interface MasterInfo {
   runtime_ok: boolean;
   runtime_message: string;
   local_ips: string[];
+  metrics: SelfMetrics | null;
 }
 
 export interface AgentStatusView {
@@ -56,8 +87,12 @@ export interface AgentStatusView {
   hostname: string;
   ips: string[];
   gpu: string | null;
+  gpu_kind: "dedicated" | "integrated" | null;
   vram_total_mb: number | null;
+  vram_shared_mb: number | null;
   vram_free_mb: number | null;
+  gpu_util_pct: number | null;
+  gpu_mem_used_mb: number | null;
   paired: boolean;
   master_id: string | null;
   master_name: string | null;
@@ -103,4 +138,17 @@ export function fmtUptime(s: number): string {
   if (s < 60) return `${s} 秒`;
   if (s < 3600) return `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
   return `${Math.floor(s / 3600)} 时 ${Math.floor((s % 3600) / 60)} 分`;
+}
+
+export function fmtBps(bps: number | null | undefined): string {
+  if (bps == null) return "-";
+  if (bps >= 1024 ** 2) return `${(bps / 1024 ** 2).toFixed(1)} MB/s`;
+  if (bps >= 1024) return `${(bps / 1024).toFixed(1)} KB/s`;
+  return `${bps} b/s`;
+}
+
+export function gpuKindLabel(kind: string | null | undefined): string {
+  if (kind === "integrated") return "核显（共享内存）";
+  if (kind === "dedicated") return "独显";
+  return "";
 }

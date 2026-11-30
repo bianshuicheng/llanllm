@@ -16,6 +16,8 @@ pub const PROTO_VERSION: u32 = 1;
 pub const FRAME_MAX: usize = 1024 * 1024;
 
 /// —— UDP 发现心跳（不含签名的主体）——
+/// 监控字段（v0.1.3+，全部可选）：旧版本收到新心跳时 serde 会忽略未知字段，
+/// 新版本收到旧心跳时缺省为 None——双向向后兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatBase {
     pub v: u32,
@@ -28,11 +30,35 @@ pub struct HeartbeatBase {
     pub gpu: Option<String>,
     pub vram_free_mb: Option<u64>,
     pub vram_total_mb: Option<u64>,
+    /// GPU 类型："dedicated" | "integrated"（核显，共享内存）
+    #[serde(default)]
+    pub gpu_kind: Option<String>,
+    /// 核显的共享系统内存额度
+    #[serde(default)]
+    pub vram_shared_mb: Option<u64>,
+    /// GPU 利用率（仅 NVIDIA；核显无接口为 null）
+    #[serde(default)]
+    pub gpu_util_pct: Option<u32>,
+    #[serde(default)]
+    pub gpu_mem_used_mb: Option<u64>,
+    #[serde(default)]
     pub version: String,
     /// 已配对的主控 id（未配对为 null）
     pub master_id: Option<String>,
     pub rpc_port: u16,
     pub ctl_port: u16,
+    /// CPU 利用率（采样窗口均值）
+    #[serde(default)]
+    pub cpu_pct: Option<f32>,
+    #[serde(default)]
+    pub mem_used_mb: Option<u64>,
+    #[serde(default)]
+    pub mem_total_mb: Option<u64>,
+    /// 网络收/发速率（bps，采样窗口均值）
+    #[serde(default)]
+    pub net_rx_bps: Option<u64>,
+    #[serde(default)]
+    pub net_tx_bps: Option<u64>,
     /// 自 1970 的秒数，主控用于防重放（容忍 ±60s）
     pub ts: i64,
 }

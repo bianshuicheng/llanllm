@@ -3,7 +3,7 @@
 use crate::agent::rpc_runner::RpcRunner;
 use crate::common::db::Db;
 use crate::common::paths;
-use crate::common::sysinfo::{gpu_info, GpuInfo};
+use crate::common::sysinfo::{gpu_live_metrics, GpuInfo, MetricsCollector};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -30,6 +30,10 @@ pub struct AgentState {
     discovered: Mutex<HashMap<String, (String, u16)>>,
     /// 安装包注入的主控地址提示（优先级最高）
     addr_hint: Mutex<Option<(String, u16)>>,
+    /// 节点监控采集器（CPU/内存/网络速率；heartbeat 每 2s 快照一次）
+    metrics: Mutex<MetricsCollector>,
+    /// 最近一次 GPU 实时指标（NVIDIA 有值；核显为 None）
+    gpu_live: Mutex<Option<crate::common::sysinfo::GpuLive>>,
 }
 
 const PIN_TTL: Duration = Duration::from_secs(300);
@@ -54,7 +58,7 @@ impl AgentState {
         Ok(AgentState {
             db,
             id,
-            gpu: gpu_info(),
+            gpu: crate::common::sysinfo::gpu_info(),
             rpc: std::sync::Arc::new(RpcRunner::new()),
             node_key: Mutex::new(node_key),
             master_id: Mutex::new(master_id),
@@ -67,6 +71,8 @@ impl AgentState {
             app: Mutex::new(None),
             discovered: Mutex::new(HashMap::new()),
             addr_hint: Mutex::new(None),
+            metrics: Mutex::new(MetricsCollector::default()),
+            gpu_live: Mutex::new(None),
         })
     }
 
@@ -286,37 +292,46 @@ impl AgentState {
         Ok(())
     }
 
-    /// 刷新显存空闲值（NVIDIA 机器上每心跳调用）
+    /// 刷新实时指标（heartbeat 每 2s 调用）：CPU/内存/网络 + GPU 实时值。
+    /// 返回监控快照；GPU 数据同时更新内部缓存供 status_view 使用。
+    pub fn refresh_metrics(&self) -> (crate::common::sysinfo::Metrics, crate::common::sysinfo::GpuLive) {
+        let m = self.metrics.lock().unwrap().snapshot();
+        let g = gpu_live_metrics();
+        *self.gpu_live.lock().unwrap() = Some(g.clone());
+        (m, g)
+    }
+
+    /// 兼容旧调用：NVIDIA 显存空闲值（核显返回共享额度近似值）
     pub fn refresh_vram_free(&self) -> Option<u64> {
-        if self.gpu.name.as_deref().map(|n| n.contains("NVIDIA")).unwrap_or(false) {
-            let out = std::process::Command::new("nvidia-smi")
-                .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
-                .creation_flags_hide()
-                .output()
-                .ok()?;
-            let text = String::from_utf8_lossy(&out.stdout);
-            let v = text.lines().next()?.trim().parse::<u64>().ok();
-            if v.is_some() {
-                // 更新缓存值（gpu 结构不可变，改用内部可变性意义不大；返回即可）
-                return v;
-            }
-            None
-        } else {
-            self.gpu.vram_free_mb
+        let g = gpu_live_metrics();
+        if g.mem_free_mb.is_some() {
+            *self.gpu_live.lock().unwrap() = Some(g.clone());
         }
+        g.mem_free_mb.or(self.gpu.vram_free_mb)
     }
 
     pub fn status_view(&self) -> serde_json::Value {
         let (rpc_running, rpc_pid, rpc_uptime, rpc_port) = self.rpc.status();
         let master_ip = self.master_ip().unwrap_or_default();
         let selfcheck = crate::common::sysinfo::runtime_selfcheck();
+        let live = self.gpu_live.lock().unwrap().clone();
+        let m = self.metrics.lock().unwrap().snapshot();
         serde_json::json!({
             "id": self.id,
             "hostname": crate::common::sysinfo::hostname(),
             "ips": crate::common::sysinfo::local_ips(),
             "gpu": self.gpu.name,
+            "gpu_kind": self.gpu.kind,
             "vram_total_mb": self.gpu.vram_total_mb,
-            "vram_free_mb": self.gpu.vram_free_mb,
+            "vram_shared_mb": self.gpu.vram_shared_mb,
+            "vram_free_mb": live.as_ref().and_then(|g| g.mem_free_mb).or(self.gpu.vram_free_mb),
+            "gpu_util_pct": live.as_ref().and_then(|g| g.util_pct),
+            "gpu_mem_used_mb": live.as_ref().and_then(|g| g.mem_used_mb),
+            "cpu_pct": m.cpu_pct,
+            "mem_used_mb": m.mem_used_mb,
+            "mem_total_mb": m.mem_total_mb,
+            "net_rx_bps": m.net_rx_bps,
+            "net_tx_bps": m.net_tx_bps,
             "paired": self.is_paired(),
             "master_id": self.master_id(),
             "master_name": self.master_name(),
@@ -381,20 +396,4 @@ fn load_node_key() -> Option<[u8; 32]> {
 fn save_node_key(key: &[u8; 32]) -> Result<(), String> {
     let enc = crate::common::crypto::dpapi_protect(key)?;
     std::fs::write(node_key_path(), enc).map_err(|e| format!("保存密钥失败: {e}"))
-}
-
-trait HideWin {
-    fn creation_flags_hide(&mut self) -> &mut Self;
-}
-
-impl HideWin for std::process::Command {
-    fn creation_flags_hide(&mut self) -> &mut Self {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            self.creation_flags(CREATE_NO_WINDOW);
-        }
-        self
-    }
 }

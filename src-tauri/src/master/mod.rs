@@ -47,6 +47,15 @@ pub fn run() {
                                 gpu: row.gpu.clone(),
                                 vram_total_mb: row.vram_total_mb,
                                 vram_free_mb: row.vram_free_mb,
+                                gpu_kind: None,
+                                vram_shared_mb: None,
+                                gpu_util_pct: None,
+                                gpu_mem_used_mb: None,
+                                cpu_pct: None,
+                                mem_used_mb: None,
+                                mem_total_mb: None,
+                                net_rx_bps: None,
+                                net_tx_bps: None,
                                 version: row.version.unwrap_or_default(),
                                 rpc_port: crate::common::protocol::RPC_PORT_DEFAULT,
                                 ctl_port: CONTROL_PORT,
@@ -102,6 +111,7 @@ pub fn run() {
             llama_start,
             llama_stop,
             llama_status,
+            llama_nodes_progress,
             node_request,
             clear_node_cache,
             clear_master_cache,
@@ -141,12 +151,25 @@ pub struct MasterInfo {
     pub runtime_message: String,
     /// 本机各网卡 IP（导出被控端时注入的是主用 IP）
     pub local_ips: Vec<String>,
+    /// 主控自身监控（CPU/内存/GPU）
+    pub metrics: Option<SelfMetrics>,
+}
+
+/// 主控自身监控快照（主控也是推理链路成员）
+#[derive(serde::Serialize)]
+pub struct SelfMetrics {
+    pub cpu_pct: f32,
+    pub mem_used_mb: u64,
+    pub mem_total_mb: u64,
+    pub gpu: serde_json::Value,
 }
 
 #[tauri::command]
 pub fn get_master_info(state: State<'_, Arc<AppState>>) -> MasterInfo {
     let cache_dir = paths::cache_dir();
     let check = crate::common::sysinfo::runtime_selfcheck();
+    let m = crate::common::sysinfo::quick_metrics();
+    let gpu = crate::common::sysinfo::gpu_info();
     MasterInfo {
         master_id: state.master_id.clone(),
         master_name: state.master_name.clone(),
@@ -157,6 +180,12 @@ pub fn get_master_info(state: State<'_, Arc<AppState>>) -> MasterInfo {
         runtime_ok: check.ok,
         runtime_message: check.message,
         local_ips: crate::common::sysinfo::local_ips(),
+        metrics: Some(SelfMetrics {
+            cpu_pct: m.cpu_pct,
+            mem_used_mb: m.mem_used_mb,
+            mem_total_mb: m.mem_total_mb,
+            gpu: serde_json::to_value(&gpu).unwrap_or_default(),
+        }),
     }
 }
 
@@ -449,6 +478,55 @@ pub fn llama_stop(state: State<'_, Arc<AppState>>) -> Result<state::LlamaStatusV
 #[tauri::command]
 pub fn llama_status(state: State<'_, Arc<AppState>>) -> state::LlamaStatusView {
     state.llama_status()
+}
+
+/// 每节点的模型加载进度（权重缓存落盘量 / 模型总大小，封顶 99%，
+/// 全部就绪由 llama_status.chat_ready 标记）。
+#[tauri::command]
+pub async fn llama_nodes_progress(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let (model_size, running) = {
+        let g = state.llama.lock().unwrap();
+        (g.as_ref().map(|p| p.model_size), g.is_some())
+    };
+    if !running {
+        return Err("推理服务未运行".into());
+    }
+    let model_size = model_size.unwrap_or(0);
+    if model_size == 0 {
+        return Err("模型大小未知".into());
+    }
+    let sessions: Vec<(String, String, Arc<crate::master::ctl_server::CtlSession>)> = {
+        let nodes = state.nodes.lock().unwrap();
+        let sessions = state.ctl_sessions.lock().unwrap();
+        nodes
+            .values()
+            .filter(|n| n.paired && n.last_seen.elapsed() < std::time::Duration::from_secs(7))
+            .filter_map(|n| {
+                sessions
+                    .get(&n.info.id)
+                    .map(|s| (n.info.id.clone(), n.info.hostname.clone(), Arc::clone(s)))
+            })
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (id, hostname, s) in sessions {
+        let pct = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            s.request("cache.info", serde_json::json!({})),
+        )
+        .await
+        {
+            Ok(Ok(v)) => v
+                .get("bytes")
+                .and_then(|b| b.as_u64())
+                .map(|b| ((b as f64 / model_size as f64) * 100.0).min(99.0)),
+            _ => None,
+        };
+        out.push(serde_json::json!({ "id": id, "hostname": hostname, "pct": pct }));
+    }
+    Ok(out)
 }
 
 // ———————— 节点控制（缓存等，经持久会话下发） ————————

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, listenEvent } from "../../api";
+import { fmtBps, gpuKindLabel } from "../../types";
 import type { NodeView, PinInfo } from "../../types";
 
 const nodes = ref<NodeView[]>([]);
@@ -113,9 +114,46 @@ onUnmounted(() => {
 });
 
 function vramText(n: NodeView): string {
+  if (n.gpu_kind === "integrated") {
+    // 核显：工作区是共享系统内存，专用显存近乎 0
+    return `共享 ${n.vram_shared_mb != null ? `${n.vram_shared_mb} MB` : "-"}`;
+  }
   if (!n.vram_total_mb) return "-";
   const free = n.vram_free_mb != null ? ` / 空闲 ${n.vram_free_mb} MB` : "";
   return `${n.vram_total_mb} MB${free}`;
+}
+
+// 详情弹窗
+const detail = ref<NodeView | null>(null);
+const detailOpen = computed({
+  get: () => !!detail.value,
+  set: (v: boolean) => {
+    if (!v) detail.value = null;
+  },
+});
+
+function cpuText(n: NodeView): string {
+  return n.cpu_pct != null ? `${n.cpu_pct.toFixed(0)}%` : "-";
+}
+function memText(n: NodeView): string {
+  if (n.mem_total_mb == null) return "-";
+  const used = n.mem_used_mb != null ? `${n.mem_used_mb}` : "?";
+  return `${used} / ${n.mem_total_mb} MB`;
+}
+function netText(n: NodeView): string {
+  if (n.net_rx_bps == null && n.net_tx_bps == null) return "-";
+  return `↓ ${fmtBps(n.net_rx_bps)} · ↑ ${fmtBps(n.net_tx_bps)}`;
+}
+function gpuUtilText(n: NodeView): string {
+  if (n.gpu_kind === "integrated") return "—（核显无利用率接口）";
+  if (n.gpu_util_pct == null) return "-";
+  return `${n.gpu_util_pct}%`;
+}
+function gpuMemText(n: NodeView): string {
+  if (n.gpu_kind === "integrated") return "共享（见显存列）";
+  if (n.gpu_mem_used_mb == null) return "-";
+  const total = n.vram_total_mb != null ? ` / ${n.vram_total_mb} MB` : "";
+  return `${n.gpu_mem_used_mb} MB${total}`;
 }
 </script>
 
@@ -143,29 +181,45 @@ function vramText(n: NodeView): string {
     </div>
 
     <el-table :data="nodes" style="width: 100%" v-loading="loading">
-      <el-table-column label="状态" width="90">
+      <el-table-column label="状态" width="80">
         <template #default="{ row }">
           <span :class="['node-dot', row.online ? 'online' : 'offline']" />
           {{ row.online ? "在线" : "离线" }}
         </template>
       </el-table-column>
-      <el-table-column prop="hostname" label="主机名" min-width="140" />
-      <el-table-column prop="ip" label="IP" width="140" />
-      <el-table-column label="GPU" min-width="180">
-        <template #default="{ row }">{{ row.gpu || "未检测到" }}</template>
+      <el-table-column prop="hostname" label="主机名" min-width="120" />
+      <el-table-column prop="ip" label="IP" width="120" />
+      <el-table-column label="GPU" min-width="160">
+        <template #default="{ row }">
+          {{ row.gpu || "未检测到" }}
+          <el-tag v-if="row.gpu_kind === 'integrated'" size="small" type="info">核显</el-tag>
+        </template>
       </el-table-column>
-      <el-table-column label="显存" min-width="160">
+      <el-table-column label="显存" min-width="130">
         <template #default="{ row }">{{ vramText(row) }}</template>
       </el-table-column>
-      <el-table-column prop="version" label="版本" width="90" />
-      <el-table-column label="配对" width="100">
+      <el-table-column label="CPU" width="70">
+        <template #default="{ row }">{{ cpuText(row) }}</template>
+      </el-table-column>
+      <el-table-column label="内存" min-width="120">
+        <template #default="{ row }">{{ memText(row) }}</template>
+      </el-table-column>
+      <el-table-column label="GPU 利用率" width="90">
+        <template #default="{ row }">{{ gpuUtilText(row) }}</template>
+      </el-table-column>
+      <el-table-column label="网络" min-width="130">
+        <template #default="{ row }">{{ netText(row) }}</template>
+      </el-table-column>
+      <el-table-column prop="version" label="版本" width="70" />
+      <el-table-column label="配对" width="90">
         <template #default="{ row }">
           <el-tag v-if="row.paired" type="success">已配对</el-tag>
           <el-tag v-else type="info">未配对</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="160" fixed="right">
+      <el-table-column label="操作" width="170" fixed="right">
         <template #default="{ row }">
+          <el-button size="small" @click="detail = row">详情</el-button>
           <el-button
             v-if="!row.paired"
             size="small"
@@ -181,6 +235,32 @@ function vramText(n: NodeView): string {
         </template>
       </el-table-column>
     </el-table>
+
+    <el-dialog v-model="detailOpen" title="节点详情" width="640px">
+      <el-descriptions v-if="detail" :column="2" size="small" border>
+        <el-descriptions-item label="主机名">{{ detail.hostname }}</el-descriptions-item>
+        <el-descriptions-item label="IP">{{ detail.ip }}</el-descriptions-item>
+        <el-descriptions-item label="GPU">{{ detail.gpu || "未检测到" }}</el-descriptions-item>
+        <el-descriptions-item label="GPU 类型">{{ gpuKindLabel(detail.gpu_kind) || "-" }}</el-descriptions-item>
+        <el-descriptions-item label="显存">{{ vramText(detail) }}</el-descriptions-item>
+        <el-descriptions-item label="显存占用">{{ gpuMemText(detail) }}</el-descriptions-item>
+        <el-descriptions-item label="GPU 利用率">{{ gpuUtilText(detail) }}</el-descriptions-item>
+        <el-descriptions-item label="CPU 利用率">{{ cpuText(detail) }}</el-descriptions-item>
+        <el-descriptions-item label="内存">{{ memText(detail) }}</el-descriptions-item>
+        <el-descriptions-item label="网络">{{ netText(detail) }}</el-descriptions-item>
+        <el-descriptions-item label="RPC 端口">{{ detail.rpc_port }}</el-descriptions-item>
+        <el-descriptions-item label="版本">{{ detail.version }}</el-descriptions-item>
+        <el-descriptions-item label="在线状态">
+          {{ detail.online ? "在线" : "离线（心跳超 7 秒）" }}
+        </el-descriptions-item>
+        <el-descriptions-item label="配对状态">
+          {{ detail.paired ? "已配对" : "未配对" }}
+        </el-descriptions-item>
+      </el-descriptions>
+      <p class="hint" style="margin-top: 10px">
+        数据来自被控端心跳（每 2 秒刷新）。核显的显存为共享系统内存额度，无独立利用率接口（显示 —）。
+      </p>
+    </el-dialog>
 
     <el-dialog v-model="pairDialog" title="配对进行中" width="440px" :close-on-click-modal="false">
       <div style="text-align: center">

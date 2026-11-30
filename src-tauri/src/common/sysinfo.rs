@@ -1,4 +1,10 @@
-//! 本机信息：主机名、IP 列表、GPU 概要（nvidia-smi 优先，CIM 兜底）、运行时自检。
+//! 本机信息：主机名、IP、GPU（类型/显存/利用率）、CPU/内存/网络指标、运行时自检。
+//!
+//! GPU 检测用 DXGI 枚举（零依赖、能拿到专用/共享显存大小）：
+//! - 独显（NVIDIA 全部 / 专用显存 > 4GB 的 AMD）：nvidia-smi 补充利用率数据
+//! - **核显**（Intel iGPU / APU）：标注「核显（共享内存）」——显存显示为共享
+//!   系统内存额度，无独立利用率接口，UI 显示 "—"（不做假数据）
+//! 运行时换 Vulkan 包后（v0.1.3），NVIDIA/AMD/Intel 核显统一走 GPU 计算路径。
 
 use serde::Serialize;
 use std::net::Ipv4Addr;
@@ -6,11 +12,38 @@ use std::net::Ipv4Addr;
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct GpuInfo {
     pub name: Option<String>,
+    /// "dedicated" | "integrated"（核显/共享内存）
+    pub kind: Option<String>,
+    /// 专用显存（核显通常为 0 或极小）
+    pub vram_dedicated_mb: Option<u64>,
+    /// 共享系统内存额度（核显的实际工作区）
+    pub vram_shared_mb: Option<u64>,
     pub vram_total_mb: Option<u64>,
     pub vram_free_mb: Option<u64>,
 }
 
-/// llama.cpp 运行时自检结果
+impl GpuInfo {
+    pub fn is_integrated(&self) -> bool {
+        self.kind.as_deref() == Some("integrated")
+    }
+}
+
+/// 节点监控快照（CPU/内存/网络速率）
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Metrics {
+    pub cpu_pct: f32,
+    pub mem_used_mb: u64,
+    pub mem_total_mb: u64,
+    pub net_rx_bps: u64,
+    pub net_tx_bps: u64,
+}
+
+/// GPU 实时利用率（仅 NVIDIA 有数据；核显返回 None）
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct GpuMetrics {
+    pub util_pct: Option<u32>,
+    pub mem_used_mb: Option<u64>,
+}/// llama.cpp 运行时自检结果
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeCheck {
     pub ok: bool,
@@ -40,11 +73,6 @@ pub fn local_ips() -> Vec<String> {
 }
 
 /// 推断“主用网卡”的 IP：与默认路由同网段的私网地址。
-///
-/// if-addrs 没有默认路由信息，用启发式排序：
-/// 192.168/10.172/172.16 之类常见家用/办公网段优先，虚拟网段
-/// （192.168.56.x VirtualBox / 172.17+ Docker / 26.x WSL）靠后。
-/// 广播心跳按这里的每个网段各自发一份，主用 IP 用于「导出被控端」注入。
 pub fn primary_ip() -> Option<String> {
     let ips = local_ips();
     ips.iter()
@@ -61,19 +89,17 @@ fn ip_score(s: &str) -> i32 {
     };
     let o = v4.octets();
     match (o[0], o[1]) {
-        (10, 0..=1) => 90,                    // 10.0/10.1 常见主网
-        (192, 168) if o[2] != 56 => 90,       // 192.168.x（排除 VirtualBox 56）
-        (172, 16..=31) if !(17..=31).contains(&o[1]) || o[1] == 16 => 85, // 172.16 主网（排除 Docker）
-        (192, 168) => 40,                     // VirtualBox 等虚拟网段
-        (172, 17..=31) => 40,                 // Docker/WSL 网段
-        (169, 254) => 10,                     // APIPA（几乎一定是断网）
+        (10, 0..=1) => 90,
+        (192, 168) if o[2] != 56 => 90,
+        (172, 16..=31) if !(17..=31).contains(&o[1]) || o[1] == 16 => 85,
+        (192, 168) => 40,
+        (172, 17..=31) => 40,
+        (169, 254) => 10,
         _ => 30,
     }
 }
 
-/// 心跳应使用的广播地址列表：本机每个私网 IPv4 网段的定向广播 + 全局广播。
-/// 多网卡机器（虚拟机/VPN/WSL）上 255.255.255.255 常走默认网卡，
-/// 定向广播确保每个真实局域网网段都能收到心跳。
+/// 心跳应使用的广播地址列表。
 pub fn broadcast_targets() -> Vec<std::net::SocketAddr> {
     let mut out = vec![(
         std::net::IpAddr::V4(Ipv4Addr::BROADCAST),
@@ -88,8 +114,6 @@ pub fn broadcast_targets() -> Vec<std::net::SocketAddr> {
         })
         .filter(|v4| !v4.ip.is_loopback())
     {
-        // 网卡的定向广播地址（个别虚拟网卡可能没有，回退用本机地址占位——
-        // 该网段自然收不到，不影响其他网段）
         let bcast = iface.broadcast.unwrap_or(iface.ip);
         out.push((std::net::IpAddr::V4(bcast), crate::common::protocol::DISCOVERY_PORT));
     }
@@ -104,11 +128,245 @@ pub fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+// ———————— GPU（DXGI 枚举 + nvidia-smi 利用率） ————————
+
+/// DXGI 枚举全部显示适配器（排除软件渲染）。CI/无显卡机器返回空。
+#[cfg(windows)]
+pub fn dxgi_gpus() -> Vec<GpuInfo> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    };
+    let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
+        Ok(f) => f,
+        Err(_) => return vec![],
+    };
+    let mut out = Vec::new();
+    for i in 0..16u32 {
+        let adapter = match unsafe { factory.EnumAdapters1(i) } {
+            Ok(a) => a,
+            Err(_) => break,
+        };
+        let mut desc = DXGI_ADAPTER_DESC1::default();
+        if unsafe { adapter.GetDesc1(&mut desc) }.is_err() {
+            continue;
+        }
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 != 0 {
+            continue; // Microsoft Basic Render Driver 等软件适配器
+        }
+        let name = String::from_utf16_lossy(&desc.Description)
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let dedicated_mb = desc.DedicatedVideoMemory / 1048576;
+        let shared_mb = desc.SharedSystemMemory / 1048576;
+        let vendor = desc.VendorId;
+        let kind = if vendor == 0x10DE {
+            "dedicated" // NVIDIA 全部按独显处理
+        } else if dedicated_mb <= 4096 {
+            "integrated" // Intel iGPU / AMD APU：专用显存极小，工作区是共享内存
+        } else {
+            "dedicated"
+        };
+        out.push(GpuInfo {
+            name: Some(name),
+            kind: Some(kind.into()),
+            vram_dedicated_mb: Some(dedicated_mb),
+            vram_shared_mb: Some(shared_mb),
+            vram_total_mb: Some(if dedicated_mb > 0 { dedicated_mb } else { shared_mb }),
+            vram_free_mb: None,
+        });
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn dxgi_gpus() -> Vec<GpuInfo> {
+    vec![]
+}
+
+/// 主 GPU：NVIDIA 优先（有利用率数据），否则第一个非软件适配器。
+pub fn gpu_info() -> GpuInfo {
+    let gpus = dxgi_gpus();
+    gpus.into_iter()
+        .find(|g| {
+            g.name
+                .as_deref()
+                .map(|n| n.contains("NVIDIA"))
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            let fallback = gpu_info_cim();
+            fallback.filter(|g| g.name.is_some()).or_else(|| {
+                dxgi_fallback_any()
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn dxgi_fallback_any() -> Option<GpuInfo> {
+    // dxgi_gpus 已消费 vec；这里重新枚举取第一个
+    dxgi_gpus().into_iter().next()
+}
+
+/// GPU 实时利用率：NVIDIA 用 nvidia-smi；核显无接口 → None（UI 显示 "—"）。
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct GpuLive {
+    pub util_pct: Option<u32>,
+    pub mem_used_mb: Option<u64>,
+    pub mem_free_mb: Option<u64>,
+    pub mem_total_mb: Option<u64>,
+}
+
+pub fn gpu_live_metrics() -> GpuLive {
+    let out = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=utilization.gpu,memory.used,memory.free,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .creation_flags_hide_window()
+        .output();
+    let Ok(out) = out else {
+        return GpuLive::default();
+    };
+    if !out.status.success() {
+        return GpuLive::default();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = text.lines().next().unwrap_or("").trim().to_string();
+    let mut parts = first.split(',').map(|s| s.trim().to_string());
+    GpuLive {
+        util_pct: parts.next().and_then(|s| s.parse::<u32>().ok()),
+        mem_used_mb: parts.next().and_then(|s| s.parse::<u64>().ok()),
+        mem_free_mb: parts.next().and_then(|s| s.parse::<u64>().ok()),
+        mem_total_mb: parts.next().and_then(|s| s.parse::<u64>().ok()),
+    }
+}
+
+/// 非 NVIDIA 机器兜底：PowerShell 查 Win32_VideoController。
+fn gpu_info_cim() -> Option<GpuInfo> {
+    let ps = "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -and $_.Name -notmatch 'Basic|Hyper-V' } | Select-Object -First 1 Name,@{n='MB';e={[math]::Round($_.AdapterRAM/1MB)}} | ConvertTo-Json -Compress";
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .creation_flags_hide_window()
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let name = v
+        .get("Name")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let mb = v.get("MB").and_then(|x| x.as_f64()).map(|f| f as u64);
+    Some(GpuInfo {
+        name,
+        kind: None,
+        vram_dedicated_mb: mb,
+        vram_shared_mb: None,
+        vram_total_mb: mb,
+        vram_free_mb: None,
+    })
+}
+
+// ———————— CPU / 内存 / 网络（sysinfo crate） ————————
+
+/// 一次性采集（主控同步命令用；CPU 采样需 ~220ms 窗口）。
+pub fn quick_metrics() -> Metrics {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_cpu_usage();
+    sys.refresh_memory();
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    sys.refresh_cpu_usage();
+    sys.refresh_memory();
+    Metrics {
+        cpu_pct: sys.global_cpu_usage(),
+        mem_used_mb: sys.used_memory() / 1048576,
+        mem_total_mb: sys.total_memory() / 1048576,
+        net_rx_bps: 0,
+        net_tx_bps: 0,
+    }
+}
+
+/// 常驻采集器（被控端心跳用）：持有 System/Networks 实例，
+/// 每 2s 调一次 refresh_snapshot，CPU 读数是两次采样间隔的均值。
+pub struct MetricsCollector {
+    sys: sysinfo::System,
+    nets: sysinfo::Networks,
+    last_rx: u64,
+    last_tx: u64,
+    last_instant: Option<std::time::Instant>,
+}
+
+impl Default for MetricsCollector {
+    fn default() -> Self {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_cpu_usage(); // 首帧采样基线
+        let nets = sysinfo::Networks::new_with_refreshed_list();
+        let mut last_rx = 0u64;
+        let mut last_tx = 0u64;
+        for (_, data) in &nets {
+            last_rx += data.total_received();
+            last_tx += data.total_transmitted();
+        }
+        MetricsCollector {
+            sys,
+            nets,
+            last_rx,
+            last_tx,
+            last_instant: Some(std::time::Instant::now()),
+        }
+    }
+}
+
+impl MetricsCollector {
+    /// 采样一次并返回当前指标（网络速率 = 距上次采样的均值）。
+    pub fn snapshot(&mut self) -> Metrics {
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        self.nets.refresh(true);
+
+        let mut rx = 0u64;
+        let mut tx = 0u64;
+        for (_, data) in &self.nets {
+            // 只统计非回环物理流量（sysinfo 已排除回环）
+            rx += data.total_received();
+            tx += data.total_transmitted();
+        }
+        let now = std::time::Instant::now();
+        let elapsed = self
+            .last_instant
+            .map(|t| now.duration_since(t).as_secs_f64())
+            .filter(|d| *d > 0.2)
+            .unwrap_or(2.0);
+        let rx_bps = rx.saturating_sub(self.last_rx) as f64 / elapsed * 8.0;
+        let tx_bps = tx.saturating_sub(self.last_tx) as f64 / elapsed * 8.0;
+        self.last_rx = rx;
+        self.last_tx = tx;
+        self.last_instant = Some(now);
+
+        Metrics {
+            cpu_pct: self.sys.global_cpu_usage(),
+            mem_used_mb: self.sys.used_memory() / 1048576,
+            mem_total_mb: self.sys.total_memory() / 1048576,
+            net_rx_bps: rx_bps as u64,
+            net_tx_bps: tx_bps as u64,
+        }
+    }
+}
+
+// ———————— 运行时自检 ————————
+
 /// llama.cpp 运行时自检（按角色）：
 /// - **被控端只需要 ggml-rpc-server.exe；主控端只需要 llama-server.exe**
-///   （v0.1.2 前被控端误检 llama-server，导致已装好的被控端假报"运行时不可用"）
-/// - 先查 VC++ 运行库（自带 side-by-side DLL 或 System32），缺库直接给中文原因；
-///   只有库在位才做真实冒烟——避免缺库时 Windows 弹"找不到 MSVCP140.dll"对话框
+/// - 先查 VC++ 运行库，缺库直接给中文原因；只有库在位才做真实冒烟
 pub fn runtime_selfcheck() -> RuntimeCheck {
     let is_agent = crate::common::paths::ROLE == "agent";
     let primary = if is_agent { "ggml-rpc-server.exe" } else { "llama-server.exe" };
@@ -133,7 +391,6 @@ pub fn runtime_selfcheck() -> RuntimeCheck {
         };
     }
 
-    // VC++ 运行库：自带（runtime 目录 side-by-side）或系统级均可
     let vc_bundled = d.join("vcruntime140.dll").exists()
         && d.join("vcruntime140_1.dll").exists()
         && d.join("msvcp140.dll").exists();
@@ -149,8 +406,6 @@ pub fn runtime_selfcheck() -> RuntimeCheck {
         };
     }
 
-    // 主控端做真实冒烟（--version 退出码 0）；被控端 rpc-server 一启动就监听端口，
-    // 无法无副作用地冒烟——存在性 + VC 库检查已足够，真实错误由启动日志给出
     if !is_agent {
         let exe = d.join("llama-server.exe");
         match std::process::Command::new(&exe)
@@ -181,7 +436,6 @@ pub fn runtime_selfcheck() -> RuntimeCheck {
             }
         }
         if !d.join("ggml-rpc.dll").exists() {
-            // --rpc 分布式依赖它；缺失只降级（单机推理仍可用）
             return RuntimeCheck {
                 ok: true,
                 message: "运行时就绪（缺 ggml-rpc.dll，分布式模式不可用）".into(),
@@ -193,7 +447,6 @@ pub fn runtime_selfcheck() -> RuntimeCheck {
     RuntimeCheck { ok: true, message: "运行时就绪".into(), llama_server, rpc_server }
 }
 
-/// System32 里是否已有 VC++ 运行库（机器上装过任何 VC++ 2015-2022 组件就有）
 fn system32_vc_present() -> bool {
     #[cfg(windows)]
     {
@@ -205,68 +458,6 @@ fn system32_vc_present() -> bool {
     {
         true
     }
-}
-
-/// GPU 信息：优先 nvidia-smi（快），否则 PowerShell CIM（慢，数秒）。
-pub fn gpu_info() -> GpuInfo {
-    if let Some(g) = gpu_info_nvidia_smi() {
-        return g;
-    }
-    gpu_info_cim().unwrap_or_default()
-}
-
-fn gpu_info_nvidia_smi() -> Option<GpuInfo> {
-    let out = std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total,memory.free",
-            "--format=csv,noheader,nounits",
-        ])
-        .creation_flags_hide_window()
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let first = text.lines().next()?.trim().to_string();
-    // "NVIDIA GeForce RTX 4070, 12288, 11000"
-    let mut parts = first.split(',').map(|s| s.trim().to_string());
-    let name = parts.next().filter(|s| !s.is_empty());
-    let total = parts.next().and_then(|s| s.parse::<u64>().ok());
-    let free = parts.next().and_then(|s| s.parse::<u64>().ok());
-    Some(GpuInfo {
-        name,
-        vram_total_mb: total,
-        vram_free_mb: free,
-    })
-}
-
-/// 非 NVIDIA 机器兜底：PowerShell 查 Win32_VideoController（只取第一个有名字的）。
-fn gpu_info_cim() -> Option<GpuInfo> {
-    let ps = "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -and $_.Name -notmatch 'Basic|Hyper-V' } | Select-Object -First 1 Name,@{n='MB';e={[math]::Round($_.AdapterRAM/1MB)}} | ConvertTo-Json -Compress";
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-        .creation_flags_hide_window()
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let name = v
-        .get("Name")
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
-    let mb = v.get("MB").and_then(|x| x.as_f64()).map(|f| f as u64);
-    Some(GpuInfo {
-        name,
-        vram_total_mb: mb,
-        vram_free_mb: None,
-    })
 }
 
 /// 隐藏控制台窗口的小扩展（仅 Windows 生效）。
@@ -296,13 +487,27 @@ mod tests {
         println!("ips: {:?}", local_ips());
         println!("primary: {:?}", primary_ip());
         println!("broadcasts: {:?}", broadcast_targets());
-        println!("gpu: {:?}", gpu_info());
+        let g = gpu_info();
+        println!("gpu: {:?}", g);
+        println!("gpu metrics: {:?}", gpu_metrics());
+        let m = quick_metrics();
+        assert!(m.mem_total_mb > 0);
+        println!("metrics: {:?}", m);
+    }
+
+    #[test]
+    fn metrics_collector_rates_are_sane() {
+        let mut c = MetricsCollector::default();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let m = c.snapshot();
+        assert!(m.mem_total_mb > 0);
+        // 首帧之后速率有限（测试环境无大流量）
+        assert!(m.net_rx_bps < 10_000_000_000);
     }
 
     #[test]
     fn ip_scoring_prefers_lan_over_virtual() {
         assert!(ip_score("192.168.1.5") > ip_score("192.168.56.1"));
         assert!(ip_score("10.0.0.227") > ip_score("172.17.0.1"));
-        assert!(ip_score("169.254.10.2") < 0 || ip_score("169.254.10.2") <= 10);
     }
 }

@@ -30,7 +30,8 @@ pub async fn run_heartbeat(state: Arc<AgentState>) {
 
     loop {
         let master_id = state.master_id();
-        let free = state.refresh_vram_free();
+        // 监控采样：CPU/内存/网络 + GPU 实时值（NVIDIA 有利用率；核显为 None）
+        let (m, g) = state.refresh_metrics();
         let hb = HeartbeatBase {
             v: PROTO_VERSION,
             kind: "hb".into(),
@@ -38,12 +39,21 @@ pub async fn run_heartbeat(state: Arc<AgentState>) {
             hostname: crate::common::sysinfo::hostname(),
             ips: crate::common::sysinfo::local_ips(),
             gpu: state.gpu.name.clone(),
-            vram_free_mb: free.or(state.gpu.vram_free_mb),
+            vram_free_mb: g.mem_free_mb.or(state.gpu.vram_free_mb),
             vram_total_mb: state.gpu.vram_total_mb,
+            gpu_kind: state.gpu.kind.clone(),
+            vram_shared_mb: state.gpu.vram_shared_mb,
+            gpu_util_pct: g.util_pct,
+            gpu_mem_used_mb: g.mem_used_mb,
             version: crate::common::sysinfo::app_version(),
             master_id: master_id.clone(),
             rpc_port: state.rpc.port(),
             ctl_port,
+            cpu_pct: Some(m.cpu_pct),
+            mem_used_mb: Some(m.mem_used_mb),
+            mem_total_mb: Some(m.mem_total_mb),
+            net_rx_bps: Some(m.net_rx_bps),
+            net_tx_bps: Some(m.net_tx_bps),
             ts: chrono::Utc::now().timestamp(),
         };
         let signed = HeartbeatSigned {
