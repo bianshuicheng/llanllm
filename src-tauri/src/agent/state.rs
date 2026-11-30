@@ -35,7 +35,7 @@ pub struct AgentState {
     /// 最近一次 GPU 实时指标（NVIDIA 有值；核显为 None）
     gpu_live: Mutex<Option<crate::common::sysinfo::GpuLive>>,
     /// 进行中的更新接收会话（主控经控制通道推送安装包）
-    update_rx: Mutex<Option<UpdateSession>>,
+    pub update_rx: Mutex<Option<UpdateSession>>,
 }
 
 /// 主控推送的更新安装包接收状态（顺序分块追加写入）
