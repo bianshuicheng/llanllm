@@ -229,8 +229,9 @@ impl AppState {
         use std::sync::atomic::Ordering;
         let ready = self.llama_ready.load(Ordering::Relaxed);
         let logs = self.llama_logs.lock().unwrap().clone();
-        match self.llama.try_lock() {
-            Ok(Some(p)) => LlamaStatusView {
+        let guard = self.llama.lock().unwrap();
+        match guard.as_ref() {
+            Some(p) => LlamaStatusView {
                 running: true,
                 port: p.port,
                 model_name: Some(p.model_name.clone()),
@@ -239,12 +240,13 @@ impl AppState {
                 ctx_size: Some(p.ctx_size),
                 ngl: Some(p.ngl),
                 rpc_targets: p.rpc_targets.clone(),
+                logs,
                 progress: Some(Self::progress_from(&logs, ready, p.started_at)),
                 chat_ready: ready,
                 model_size: Some(p.model_size),
                 base_url: format!("http://127.0.0.1:{}", p.port),
             },
-            _ => LlamaStatusView {
+            None => LlamaStatusView {
                 running: false,
                 port: crate::common::protocol::LLAMA_PORT_DEFAULT,
                 model_name: None,
@@ -273,7 +275,13 @@ impl AppState {
             return LlamaProgress { phase: "可对话".into(), percent: 100 };
         }
         // 从最新往回找里程碑（日志为追加式，最新状态决定阶段）
-        let recent = logs.iter().rev().take(400).collect::<Vec<_>>().join("\n");
+        let recent = logs
+            .iter()
+            .rev()
+            .take(400)
+            .map(|s| s.as_str())
+            .collect::<Vec<&str>>()
+            .join("\n");
         let elapsed = started_at.elapsed().as_secs();
         if recent.contains("listening") {
             return LlamaProgress { phase: "预热中（服务已监听）".into(), percent: 92 };

@@ -134,7 +134,7 @@ pub fn app_version() -> String {
 #[cfg(windows)]
 pub fn dxgi_gpus() -> Vec<GpuInfo> {
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
     };
     let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
         Ok(f) => f,
@@ -491,7 +491,7 @@ mod tests {
         println!("broadcasts: {:?}", broadcast_targets());
         let g = gpu_info();
         println!("gpu: {:?}", g);
-        println!("gpu metrics: {:?}", gpu_metrics());
+        println!("gpu live: {:?}", gpu_live_metrics());
         let m = quick_metrics();
         assert!(m.mem_total_mb > 0);
         println!("metrics: {:?}", m);
