@@ -231,21 +231,24 @@ impl AppState {
         let logs = self.llama_logs.lock().unwrap().clone();
         let guard = self.llama.lock().unwrap();
         match guard.as_ref() {
-            Some(p) => LlamaStatusView {
-                running: true,
-                port: p.port,
-                model_name: Some(p.model_name.clone()),
-                model_path: Some(p.model_path.clone()),
-                uptime_s: p.started_at.elapsed().as_secs(),
-                ctx_size: Some(p.ctx_size),
-                ngl: Some(p.ngl),
-                rpc_targets: p.rpc_targets.clone(),
-                logs,
-                progress: Some(Self::progress_from(&logs, ready, p.started_at)),
-                chat_ready: ready,
-                model_size: Some(p.model_size),
-                base_url: format!("http://127.0.0.1:{}", p.port),
-            },
+            Some(p) => {
+                let progress = Some(Self::progress_from(&logs, ready, p.started_at));
+                LlamaStatusView {
+                    running: true,
+                    port: p.port,
+                    model_name: Some(p.model_name.clone()),
+                    model_path: Some(p.model_path.clone()),
+                    uptime_s: p.started_at.elapsed().as_secs(),
+                    ctx_size: Some(p.ctx_size),
+                    ngl: Some(p.ngl),
+                    rpc_targets: p.rpc_targets.clone(),
+                    logs,
+                    progress,
+                    chat_ready: ready,
+                    model_size: Some(p.model_size),
+                    base_url: format!("http://127.0.0.1:{}", p.port),
+                }
+            }
             None => LlamaStatusView {
                 running: false,
                 port: crate::common::protocol::LLAMA_PORT_DEFAULT,
