@@ -375,6 +375,106 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
             });
             CtlResponse::ok(id, serde_json::json!({"started": true}))
         }
+        // —— 开机自启（主控可远程控制） ——
+        "autostart.get" => {
+            CtlResponse::ok(id, serde_json::json!({ "enabled": crate::common::autostart::is_enabled() }))
+        }
+        "autostart.set" => {
+            let Some(on) = req.params.get("enabled").and_then(|v| v.as_bool()) else {
+                return CtlResponse::err(id, 400, "缺少 enabled");
+            };
+            match crate::common::autostart::set_enabled(on) {
+                Ok(()) => {
+                    state.push_ui_log(if on {
+                        "已开启开机自启（主控指令）".into()
+                    } else {
+                        "已关闭开机自启（主控指令）".into()
+                    });
+                    CtlResponse::ok(id, serde_json::json!({"enabled": on}))
+                }
+                Err(e) => CtlResponse::err(id, 500, e),
+            }
+        }
+        // —— 被控端更新：主控分块推送安装包（走本加密通道，每块 ≤512KB） ——
+        "update.begin" => {
+            let Some(size) = req.params.get("size").and_then(|v| v.as_u64()) else {
+                return CtlResponse::err(id, 400, "缺少 size");
+            };
+            if size == 0 || size > 512 * 1024 * 1024 {
+                return CtlResponse::err(id, 400, "安装包大小异常");
+            }
+            let dir = crate::common::paths::app_dir().join("update");
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return CtlResponse::err(id, 500, format!("创建更新目录失败: {e}"));
+            }
+            let path = dir.join("agent-installer.exe");
+            let file = match std::fs::File::create(&path) {
+                Ok(f) => f,
+                Err(e) => return CtlResponse::err(id, 500, format!("创建更新文件失败: {e}")),
+            };
+            *state.update_rx.lock().unwrap() = Some(crate::agent::state::UpdateSession {
+                file,
+                path,
+                size,
+                written: 0,
+            });
+            state.push_ui_log(format!("开始接收主控推送的更新包（{size} 字节）…"));
+            CtlResponse::ok(id, serde_json::json!({"started": true, "size": size}))
+        }
+        "update.chunk" => {
+            let Some(data_b64) = req.params.get("data").and_then(|v| v.as_str()) else {
+                return CtlResponse::err(id, 400, "缺少 data");
+            };
+            let mut guard = state.update_rx.lock().unwrap();
+            let Some(session) = guard.as_mut() else {
+                return CtlResponse::err(id, 409, "未开始更新会话（先 update.begin）");
+            };
+            use base64::Engine as _;
+            let bytes = match base64::engine::general_purpose::STANDARD.decode(data_b64) {
+                Ok(b) => b,
+                Err(e) => return CtlResponse::err(id, 400, format!("数据解码失败: {e}")),
+            };
+            if session.written + bytes.len() as u64 > session.size {
+                return CtlResponse::err(id, 400, "数据超出声明大小");
+            }
+            use std::io::Write;
+            if let Err(e) = session.file.write_all(&bytes) {
+                return CtlResponse::err(id, 500, format!("写入更新文件失败: {e}"));
+            }
+            session.written += bytes.len() as u64;
+            CtlResponse::ok(id, serde_json::json!({"written": session.written}))
+        }
+        "update.commit" => {
+            let session = match state.update_rx.lock().unwrap().take() {
+                Some(s) => s,
+                None => return CtlResponse::err(id, 409, "无进行中的更新会话"),
+            };
+            if session.written != session.size {
+                return CtlResponse::err(
+                    id,
+                    400,
+                    format!("接收不完整（{}/{} 字节），更新中止", session.written, session.size),
+                );
+            }
+            let path = session.path.clone();
+            state.push_ui_log("更新包接收完成，请在本机弹出的管理员确认框中点「是」以完成安装…".into());
+            // 提权静默安装；安装器会停止旧进程 → 覆盖 → 钩子自动启动新版本。
+            // 放后台线程：不阻塞控制会话（UAC 等待可能很久）。
+            tauri::async_runtime::spawn_blocking(move || {
+                let r = crate::common::elevate::run_elevated_cmd(&path, "更新被控端");
+                if let Err(e) = r {
+                    eprintln!("[update] 提权安装失败: {e}");
+                }
+            });
+            CtlResponse::ok(id, serde_json::json!({"started": true}))
+        }
+        "update.abort" => {
+            if let Some(session) = state.update_rx.lock().unwrap().take() {
+                let _ = std::fs::remove_file(&session.path);
+            }
+            state.push_ui_log("主控取消了更新推送".into());
+            CtlResponse::ok(id, serde_json::json!({"aborted": true}))
+        }
         other => CtlResponse::err(id, 404, format!("未知指令: {other}")),
     }
 }

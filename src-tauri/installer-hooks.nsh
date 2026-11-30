@@ -127,6 +127,12 @@ ${StrTrimNewLines}
   Pop $2
   nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LLanLLM Agent RPC" dir=in action=allow protocol=TCP localport=50052 remoteip=$R4 profile=any'
   Pop $2
+
+  ; 静默安装（主控推送自动更新）完成后自动启动新版本；
+  ; 交互安装走 finish 页的「运行程序」勾选，不冲突。
+  ${If} ${Silent}
+    Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

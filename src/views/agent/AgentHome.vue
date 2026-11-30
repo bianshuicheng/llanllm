@@ -90,6 +90,16 @@ function openCache() {
   api.openAgentCacheDir().catch((e) => ElMessage.error(String(e)));
 }
 
+async function toggleAutostart(v: boolean) {
+  try {
+    const on = await api.agentAutostartSet(v);
+    ElMessage.success(on ? "已开启开机自启" : "已关闭开机自启");
+    refresh();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
 let timer: number | undefined;
 onMounted(() => {
   refresh();
@@ -175,12 +185,19 @@ onUnmounted(() => {
             {{ fmtBytes(st.cache_bytes) }}
           </el-descriptions-item>
         </el-descriptions>
-        <div style="margin-top: 14px; display: flex; gap: 10px; flex-wrap: wrap">
+        <div style="margin-top: 14px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center">
           <el-button size="small" @click="restartRpc">重启 rpc-server</el-button>
           <el-button size="small" @click="stopRpc">停止</el-button>
           <el-button size="small" @click="clearCache">清理缓存</el-button>
           <el-button size="small" @click="openCache">打开缓存目录</el-button>
           <el-button size="small" type="danger" plain @click="unpair">解除配对</el-button>
+          <span style="display: flex; align-items: center; gap: 6px; margin-left: auto">
+            <span class="hint">开机自启</span>
+            <el-switch
+              :model-value="st.autostart"
+              @change="(v: boolean) => toggleAutostart(v)"
+            />
+          </span>
         </div>
       </el-card>
 

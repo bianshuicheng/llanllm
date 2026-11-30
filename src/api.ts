@@ -52,6 +52,12 @@ export const api = {
   listBootstrapTokens: () => invoke<BootstrapToken[]>("list_bootstrap_tokens"),
   revokeBootstrapToken: (id: string) => invoke<string>("revoke_bootstrap_token", { id }),
 
+  // —— 开机自启 / 被控更新 ——
+  autostartStatus: () => invoke<boolean>("autostart_status"),
+  autostartSet: (enabled: boolean) => invoke<boolean>("autostart_set", { enabled }),
+  pushAgentUpdate: (nodeId: string) => invoke<string>("push_agent_update", { nodeId }),
+  agentAutostartSet: (enabled: boolean) => invoke<boolean>("agent_autostart_set", { enabled }),
+
   // —— HF 下载 ——
   hfListFiles: (repoId: string) =>
     invoke<{ path: string; size: number }[]>("hf_list_files", { repoId }),

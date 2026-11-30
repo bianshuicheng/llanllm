@@ -13,6 +13,17 @@ const info = ref<{
 } | null>(null);
 const dark = ref(false);
 const hfMirror = ref("https://huggingface.co");
+const autostart = ref(false);
+
+async function toggleAutostart(v: boolean) {
+  try {
+    autostart.value = await api.autostartSet(v);
+    ElMessage.success(autostart.value ? "已开启开机自启（登录后自动启动主控台）" : "已关闭开机自启");
+  } catch (e) {
+    ElMessage.error(String(e));
+    autostart.value = await api.autostartStatus().catch(() => false);
+  }
+}
 
 const MIRROR_PRESETS = [
   { label: "官方 huggingface.co", value: "https://huggingface.co" },
@@ -86,6 +97,11 @@ onMounted(async () => {
   } catch {
     /* ignore */
   }
+  try {
+    autostart.value = await api.autostartStatus();
+  } catch {
+    /* ignore */
+  }
 });
 </script>
 
@@ -114,7 +130,11 @@ onMounted(async () => {
     </el-card>
 
     <el-card shadow="never" style="margin-bottom: 16px">
-      <template #header>外观</template>
+      <template #header>常规</template>
+      <div class="row" style="margin-bottom: 12px">
+        <span>开机自启（登录 Windows 后自动启动主控台）</span>
+        <el-switch :model-value="autostart" @change="(v: boolean) => toggleAutostart(v)" />
+      </div>
       <div class="row">
         <span>深色模式</span>
         <el-switch :model-value="dark" @change="(v: boolean) => toggleDark(v)" />
@@ -157,8 +177,15 @@ onMounted(async () => {
     </el-card>
 
     <el-card shadow="never" style="margin-top: 16px">
-      <template #header>即将推出</template>
-      <p class="hint">开机自启 · PIN 有效期设置 · 诊断日志导出</p>
+      <template #header>被控端管理</template>
+      <div class="row" style="margin-bottom: 12px">
+        <span>被控端开机自启 / 在线更新</span>
+        <span class="hint">在「节点管理 → 详情/操作」中对各节点远程控制</span>
+      </div>
+      <p class="hint">
+        被控端的「开机自启」可由本主控远程开关（走加密控制通道）；被控端版本落后时，
+        节点列表会出现「更新」按钮，推送安装包后在被控端确认 UAC 即完成升级。
+      </p>
     </el-card>
   </div>
 </template>

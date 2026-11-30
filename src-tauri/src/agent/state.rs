@@ -34,6 +34,16 @@ pub struct AgentState {
     metrics: Mutex<MetricsCollector>,
     /// 最近一次 GPU 实时指标（NVIDIA 有值；核显为 None）
     gpu_live: Mutex<Option<crate::common::sysinfo::GpuLive>>,
+    /// 进行中的更新接收会话（主控经控制通道推送安装包）
+    update_rx: Mutex<Option<UpdateSession>>,
+}
+
+/// 主控推送的更新安装包接收状态（顺序分块追加写入）
+pub struct UpdateSession {
+    pub file: std::fs::File,
+    pub path: PathBuf,
+    pub size: u64,
+    pub written: u64,
 }
 
 const PIN_TTL: Duration = Duration::from_secs(300);
@@ -73,6 +83,7 @@ impl AgentState {
             addr_hint: Mutex::new(None),
             metrics: Mutex::new(MetricsCollector::default()),
             gpu_live: Mutex::new(None),
+            update_rx: Mutex::new(None),
         })
     }
 

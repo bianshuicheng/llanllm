@@ -22,6 +22,9 @@ async function refresh(silent = false) {
   if (!silent) loading.value = true;
   try {
     nodes.value = await api.getNodes();
+    if (!masterVersion.value) {
+      masterVersion.value = (await api.getMasterInfo()).version;
+    }
     // 配对弹窗打开时轮询到目标已配对 → 自动收尾（事件不可靠时的兜底）
     if (pairDialog.value && pairingNodeId.value) {
       const t = nodes.value.find((n) => n.id === pairingNodeId.value);
@@ -79,6 +82,59 @@ async function allowFirewall() {
   }
 }
 
+// —— 推送被控端更新 ——
+const masterVersion = ref("");
+const updateDialog = ref(false);
+const updateNode = ref<NodeView | null>(null);
+const updateProgress = ref({ sent: 0, total: 0 });
+const updating = ref(false);
+
+function verKey(v: string): number[] {
+  return v.split(/[.\-]/).map((x) => parseInt(x) || 0);
+}
+
+function isUpdatable(n: NodeView): boolean {
+  if (!masterVersion.value || !n.version) return false;
+  const a = verKey(n.version);
+  const b = verKey(masterVersion.value);
+  for (let i = 0; i < 3; i++) {
+    if ((a[i] ?? 0) < (b[i] ?? 0)) return true;
+    if ((a[i] ?? 0) > (b[i] ?? 0)) return false;
+  }
+  return false;
+}
+
+async function pushUpdate(n: NodeView) {
+  try {
+    await ElMessageBox.confirm(
+      `向「${n.hostname}」推送 v${masterVersion.value} 被控端更新？\n\n推送完成后被控端会弹出管理员确认框（UAC），确认后自动完成安装并重启；配对信息与设置会保留。`,
+      "推送更新",
+      { type: "warning" },
+    );
+  } catch {
+    return;
+  }
+  updateNode.value = n;
+  updateProgress.value = { sent: 0, total: 0 };
+  updateDialog.value = true;
+  updating.value = true;
+  try {
+    const msg = await api.pushAgentUpdate(n.id);
+    ElMessage.success(msg);
+    updateDialog.value = false;
+  } catch (e) {
+    updateDialog.value = false;
+    const msg = String(e);
+    ElMessage.error(
+      msg.includes("未知指令")
+        ? `该被控端版本过旧（v${n.version}），不支持在线更新——请在其本机手动安装新版本一次。`
+        : msg,
+    );
+  } finally {
+    updating.value = false;
+  }
+}
+
 onMounted(async () => {
   await refresh();
   // 轮询兜底（事件在某些环境下不可靠）
@@ -103,6 +159,13 @@ onMounted(async () => {
   unlisteners.push(
     await listenEvent<string>("discovery-error", (msg) => {
       discoveryError.value = msg;
+    }),
+  );
+  unlisteners.push(
+    await listenEvent<{ node_id: string; sent: number; total: number }>("update-progress", (p) => {
+      if (updateNode.value?.id === p.node_id) {
+        updateProgress.value = { sent: p.sent, total: p.total };
+      }
     }),
   );
 });
@@ -217,9 +280,19 @@ function gpuMemText(n: NodeView): string {
           <el-tag v-else type="info">未配对</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="170" fixed="right">
+      <el-table-column label="操作" width="220" fixed="right">
         <template #default="{ row }">
           <el-button size="small" @click="detail = row">详情</el-button>
+          <el-button
+            v-if="isUpdatable(row)"
+            size="small"
+            type="warning"
+            plain
+            :disabled="!row.online || !row.paired || updating"
+            @click="pushUpdate(row)"
+          >
+            更新
+          </el-button>
           <el-button
             v-if="!row.paired"
             size="small"
@@ -270,6 +343,23 @@ function gpuMemText(n: NodeView): string {
       <template #footer>
         <el-button @click="cancelPair">取消配对</el-button>
       </template>
+    </el-dialog>
+    <el-dialog
+      v-model="updateDialog"
+      :title="`正在推送更新到「${updateNode?.hostname}」`"
+      width="440px"
+      :close-on-click-modal="false"
+    >
+      <el-progress
+        :percentage="updateProgress.total ? Math.round((updateProgress.sent / updateProgress.total) * 100) : 0"
+        :stroke-width="14"
+        striped
+        striped-flow
+      />
+      <p class="hint" style="margin-top: 10px">
+        块 {{ updateProgress.sent }} / {{ updateProgress.total }} ——
+        推送完成后被控端会弹出管理员确认框（UAC），确认后自动安装并重启。
+      </p>
     </el-dialog>
   </div>
 </template>

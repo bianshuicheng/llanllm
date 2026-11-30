@@ -39,7 +39,10 @@ const comps: Record<string, unknown> = {
       </el-menu>
     </el-aside>
     <el-main style="padding: 0; overflow: hidden">
-      <component :is="comps[active]" />
+      <!-- KeepAlive：切换页面不销毁组件实例，聊天记录/表单状态/滚动位置得以保留 -->
+      <KeepAlive>
+        <component :is="comps[active]" />
+      </KeepAlive>
     </el-main>
   </el-container>
 </template>

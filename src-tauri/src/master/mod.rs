@@ -120,6 +120,9 @@ pub fn run() {
             export_agent_installer,
             list_bootstrap_tokens,
             revoke_bootstrap_token,
+            autostart_status,
+            autostart_set,
+            push_agent_update,
             hf_list_files,
             hf_download,
             hf_cancel,
@@ -740,6 +743,87 @@ pub fn revoke_bootstrap_token(
 ) -> Result<String, String> {
     state.db.delete_token(&id)?;
     Ok("已作废该引导码。用它导出的安装包将无法自动入网（已装好并配对的节点不受影响）。".into())
+}
+
+// ———————— 开机自启（主控自身） ————————
+
+#[tauri::command]
+pub fn autostart_status() -> bool {
+    crate::common::autostart::is_enabled()
+}
+
+#[tauri::command]
+pub fn autostart_set(enabled: bool) -> Result<bool, String> {
+    crate::common::autostart::set_enabled(enabled)?;
+    Ok(crate::common::autostart::is_enabled())
+}
+
+// ———————— 推送被控端更新 ————————
+
+/// 更新分块大小：b64 后约 700KB，保证单帧 < FRAME_MAX(1MiB)
+const UPDATE_CHUNK: usize = 512 * 1024;
+
+/// 把被控端安装器模板经加密控制通道推送给指定节点并触发静默更新。
+/// 被控端接收完成后弹 UAC 提权安装（安装器自动重启新版本）。
+#[tauri::command]
+pub async fn push_agent_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    node_id: String,
+) -> Result<String, String> {
+    let template = export::locate_template()
+        .ok_or("未找到被控端安装器模板（runtime/agent-installer.exe），无法推送更新")?;
+    let blob = std::fs::read(&template)
+        .map_err(|e| format!("读取更新包失败（{}）：{e}", template.display()))?;
+    let size = blob.len();
+    let total_chunks = size.div_ceil(UPDATE_CHUNK);
+
+    let session = state
+        .ctl_sessions
+        .lock()
+        .unwrap()
+        .get(&node_id)
+        .map(Arc::clone)
+        .ok_or_else(|| "节点未连接（等待被控端主动连接主控）".to_string())?;
+
+    // 1) 开始会话
+    session
+        .request("update.begin", serde_json::json!({ "size": size }))
+        .await
+        .map_err(|e| format!("被控端开始接收失败：{e}"))?;
+
+    // 2) 顺序分块推送（b64）
+    use base64::Engine as _;
+    for (i, chunk) in blob.chunks(UPDATE_CHUNK).enumerate() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+        session
+            .request("update.chunk", serde_json::json!({ "data": b64 }))
+            .await
+            .map_err(|e| format!("第 {}/{} 块发送失败：{e}", i + 1, total_chunks))?;
+        app.emit(
+            "update-progress",
+            serde_json::json!({
+                "node_id": node_id,
+                "sent": i + 1,
+                "total": total_chunks,
+                "bytes_sent": (i + 1) * UPDATE_CHUNK,
+                "bytes_total": size,
+            }),
+        )
+        .ok();
+    }
+
+    // 3) 提交（被控端校验完整性后提权安装）
+    session
+        .request("update.commit", serde_json::json!({}))
+        .await
+        .map_err(|e| format!("更新提交失败：{e}"))?;
+
+    Ok(format!(
+        "更新包已推送（{total_chunks} 块，{:.1} MB）。被控端将弹出管理员确认框，\
+         确认后自动完成安装并重启；稍候节点会以新版本重新上线。",
+        size as f64 / 1048576.0
+    ))
 }
 
 // ———————— HuggingFace 下载 ————————

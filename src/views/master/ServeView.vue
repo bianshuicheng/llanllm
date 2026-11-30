@@ -46,6 +46,26 @@ const chatting = ref(false);
 const chatPhase = ref<"" | "thinking" | "outputting">("");
 let abortController: AbortController | null = null;
 
+// 聊天记录持久化：页面切换由 KeepAlive 保内存；程序重启从 localStorage 恢复
+const CHAT_KEY = "llanllm-serve-chat";
+
+function saveChat() {
+  try {
+    localStorage.setItem(CHAT_KEY, JSON.stringify(chat.value.slice(-100)));
+  } catch {
+    /* 存储满时静默 */
+  }
+}
+
+function loadChat() {
+  try {
+    const raw = localStorage.getItem(CHAT_KEY);
+    if (raw) chat.value = JSON.parse(raw);
+  } catch {
+    /* 损坏数据忽略 */
+  }
+}
+
 const chatReady = computed(() => !!status.value?.chat_ready);
 const loadingPhase = computed(() => status.value?.progress ?? null);
 const onlinePairedNodes = computed(() => nodes.value.filter((n) => n.paired && n.online));
@@ -208,6 +228,7 @@ async function sendChat() {
       });
     }
   } finally {
+    saveChat();
     chatting.value = false;
     chatPhase.value = "";
     abortController = null;
@@ -222,6 +243,7 @@ function stopGeneration() {
 function clearChat() {
   if (chatting.value) stopGeneration();
   chat.value = [];
+  saveChat();
 }
 
 function scrollBottom() {
@@ -239,6 +261,7 @@ const phaseText = computed(() => {
 let pollTimer: number | undefined;
 
 onMounted(async () => {
+  loadChat();
   await refresh();
   pollTimer = window.setInterval(async () => {
     try {

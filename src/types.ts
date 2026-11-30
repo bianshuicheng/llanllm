@@ -110,6 +110,7 @@ export interface AgentStatusView {
   bootstrap_pending: boolean;
   runtime_ok: boolean;
   runtime_message: string;
+  autostart: boolean;
 }
 
 export interface BootstrapToken {

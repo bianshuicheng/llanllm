@@ -90,6 +90,7 @@ pub fn run() {
             clear_agent_cache,
             open_agent_cache_dir,
             set_agent_rpc_port,
+            agent_autostart_set,
         ])
         .run(tauri::generate_context!())
         .expect("被控端启动失败");
@@ -102,7 +103,26 @@ pub fn get_role() -> String {
 
 #[tauri::command]
 pub fn agent_status(state: State<'_, Arc<AgentState>>) -> serde_json::Value {
-    state.status_view()
+    let mut v = state.status_view();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("autostart".into(), serde_json::json!(crate::common::autostart::is_enabled()));
+    }
+    v
+}
+
+/// 被控端本机的开机自启开关（界面直接控制）
+#[tauri::command]
+pub fn agent_autostart_set(
+    state: State<'_, Arc<AgentState>>,
+    enabled: bool,
+) -> Result<bool, String> {
+    crate::common::autostart::set_enabled(enabled)?;
+    state.push_ui_log(if enabled {
+        "已开启开机自启".into()
+    } else {
+        "已关闭开机自启".into()
+    });
+    Ok(crate::common::autostart::is_enabled())
 }
 
 #[tauri::command]
