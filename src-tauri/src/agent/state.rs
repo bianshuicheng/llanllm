@@ -7,7 +7,7 @@ use crate::common::sysinfo::{gpu_live_metrics, GpuInfo, MetricsCollector};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct AgentState {
