@@ -244,6 +244,90 @@ fn gpu_info_cim_filtered() -> Option<GpuInfo> {
     })
 }
 
+/// Vulkan 运行环境探测：loader（vulkan-1.dll）+ 已注册 ICD 列表 + GPU 驱动版本。
+/// **ICD 缺失 = 显卡驱动没装（或只有 Windows 基本显示驱动）**——
+/// 这是「核显不参与运算、共享显存零占用」的第一大根因：
+/// Vulkan 构建的 rpc-server 枚举到 0 个设备时会静默回退 CPU。
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct VulkanEnv {
+    /// Vulkan loader（Windows 10 较新版本自带；老系统/Server 可能没有）
+    pub loader_present: bool,
+    /// 已注册的 ICD（安装的显卡驱动提供的 Vulkan 驱动描述文件路径）
+    pub icds: Vec<String>,
+    pub intel_icd: bool,
+    pub nvidia_icd: bool,
+    pub amd_icd: bool,
+    /// 显示驱动版本（CIM；基本显示适配器的版本号是旧格式）
+    pub gpu_driver_version: Option<String>,
+    pub gpu_name: Option<String>,
+}
+
+fn query_icds(key: &str) -> Vec<String> {
+    let out = std::process::Command::new("reg")
+        .args(["query", key])
+        .creation_flags_hide_window()
+        .output();
+    let Ok(out) = out else {
+        return vec![];
+    };
+    if !out.status.success() {
+        return vec![]; // 键不存在 = 该处无 ICD
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let t = l.trim();
+            // 行格式："    <icd json 路径>    REG_SZ    <值>"——取第一列
+            if t.starts_with("HKEY_") || t.is_empty() {
+                None
+            } else {
+                t.split_whitespace().next().map(|s| s.to_string())
+            }
+        })
+        .filter(|s| s.to_lowercase().ends_with(".json"))
+        .collect()
+}
+
+pub fn vulkan_env() -> VulkanEnv {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let loader = std::path::PathBuf::from(&root).join("System32").join("vulkan-1.dll");
+    let mut icds = query_icds(r"HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers");
+    icds.extend(query_icds(r"HKLM\SOFTWARE\WOW6432Node\Khronos\Vulkan\ExplicitLayers"));
+    let joined = icds.join(" ").to_lowercase();
+    VulkanEnv {
+        loader_present: loader.exists(),
+        intel_icd: joined.contains("intel") || joined.contains("igvk"),
+        nvidia_icd: joined.contains("nvidia") || joined.contains("nvoglv"),
+        amd_icd: joined.contains("amd") || joined.contains("ati"),
+        icds,
+        gpu_driver_version: None,
+        gpu_name: None,
+    }
+    .with_driver_info()
+}
+
+impl VulkanEnv {
+    fn with_driver_info(mut self) -> Self {
+        let ps = "Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,DriverVersion,Status | ConvertTo-Json -Compress";
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .creation_flags_hide_window()
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(&out.stdout)) {
+                    self.gpu_name = v.get("Name").and_then(|x| x.as_str()).map(String::from);
+                    self.gpu_driver_version = v
+                        .get("DriverVersion")
+                        .and_then(|x| x.as_str())
+                        .map(String::from);
+                }
+            }
+        }
+        self
+    }
+}
+
 /// GPU 实时利用率：NVIDIA 用 nvidia-smi；核显无接口 → None（UI 显示 "—"）。
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct GpuLive {

@@ -93,9 +93,9 @@ impl RpcRunner {
         if let Some(name) = vk_device {
             Some(format!("Vulkan: {name}"))
         } else if vk_dll_loaded {
-            Some("Vulkan 初始化失败 → CPU（通常缺显卡驱动或无 GPU）".into())
+            Some("CPU — Vulkan DLL 在但初始化失败（装显卡驱动后重启可启用核显，详见诊断）".into())
         } else if logs.iter().any(|l| l.to_lowercase().contains("loaded cpu backend")) {
-            Some("CPU（未检测到 Vulkan 设备）".into())
+            Some("CPU — 未检测到 Vulkan 设备（装显卡驱动后重启可启用核显，详见诊断）".into())
         } else {
             None
         }

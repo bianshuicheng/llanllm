@@ -375,6 +375,7 @@ impl AgentState {
             "gpu_detected": crate::common::sysinfo::gpu_info(),
             "gpu_live": *self.gpu_live.lock().unwrap(),
             "compute_backend": self.rpc.backend_summary(),
+            "vulkan_env": crate::common::sysinfo::vulkan_env(),
             "vulkan_dll_present": runtime
                 .map(|d| d.join("ggml-vulkan.dll").exists())
                 .unwrap_or(false),
