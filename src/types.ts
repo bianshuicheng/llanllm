@@ -10,6 +10,7 @@ export interface NodeView {
   vram_shared_mb: number | null;
   gpu_util_pct: number | null;
   gpu_mem_used_mb: number | null;
+  compute_backend: string | null;
   cpu_pct: number | null;
   mem_used_mb: number | null;
   mem_total_mb: number | null;
@@ -93,6 +94,7 @@ export interface AgentStatusView {
   vram_free_mb: number | null;
   gpu_util_pct: number | null;
   gpu_mem_used_mb: number | null;
+  compute_backend: string | null;
   paired: boolean;
   master_id: string | null;
   master_name: string | null;

@@ -327,6 +327,7 @@ impl AgentState {
         let selfcheck = crate::common::sysinfo::runtime_selfcheck();
         let live = self.gpu_live.lock().unwrap().clone();
         let m = self.metrics.lock().unwrap().snapshot();
+        let backend = self.rpc.backend_summary();
         serde_json::json!({
             "id": self.id,
             "hostname": crate::common::sysinfo::hostname(),
@@ -338,6 +339,7 @@ impl AgentState {
             "vram_free_mb": live.as_ref().and_then(|g| g.mem_free_mb).or(self.gpu.vram_free_mb),
             "gpu_util_pct": live.as_ref().and_then(|g| g.util_pct),
             "gpu_mem_used_mb": live.as_ref().and_then(|g| g.mem_used_mb),
+            "compute_backend": backend,
             "cpu_pct": m.cpu_pct,
             "mem_used_mb": m.mem_used_mb,
             "mem_total_mb": m.mem_total_mb,
@@ -360,6 +362,26 @@ impl AgentState {
             "bootstrap_pending": self.peek_bootstrap().is_some(),
             "runtime_ok": selfcheck.ok,
             "runtime_message": selfcheck.message,
+        })
+    }
+
+    /// 完整诊断包（主控「拉取诊断」用）：rpc 全量日志 + 系统/GPU/后端信息
+    pub fn diag_json(&self) -> serde_json::Value {
+        let runtime = crate::common::paths::runtime_dir();
+        serde_json::json!({
+            "version": crate::common::sysinfo::app_version(),
+            "hostname": crate::common::sysinfo::hostname(),
+            "ips": crate::common::sysinfo::local_ips(),
+            "gpu_detected": crate::common::sysinfo::gpu_info(),
+            "gpu_live": *self.gpu_live.lock().unwrap(),
+            "compute_backend": self.rpc.backend_summary(),
+            "vulkan_dll_present": runtime
+                .map(|d| d.join("ggml-vulkan.dll").exists())
+                .unwrap_or(false),
+            "nvidia_smi_present": crate::common::sysinfo::gpu_live_metrics().mem_total_mb.is_some(),
+            "rpc_running": self.rpc.status().0,
+            "rpc_logs": self.rpc.tail_logs(300),
+            "ui_logs": self.ui_logs.lock().unwrap().clone(),
         })
     }
 }

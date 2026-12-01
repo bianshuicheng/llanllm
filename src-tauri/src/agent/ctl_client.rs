@@ -339,6 +339,8 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
             }))
         }
         "cache.info" => CtlResponse::ok(id, serde_json::json!({ "bytes": state.cache_bytes() })),
+        // 完整诊断：rpc 日志 + GPU/后端/驱动探测（主控节点详情一键拉取）
+        "diag.collect" => CtlResponse::ok(id, state.diag_json()),
         "cache.clear" => match state.clear_cache() {
             Ok(msg) => CtlResponse::ok(id, serde_json::json!(msg)),
             Err(e) => CtlResponse::err(id, 500, e),

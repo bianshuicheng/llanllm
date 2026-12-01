@@ -100,6 +100,7 @@ fn handle_packet(
         vram_shared_mb: hb.vram_shared_mb,
         gpu_util_pct: hb.gpu_util_pct,
         gpu_mem_used_mb: hb.gpu_mem_used_mb,
+        compute_backend: hb.compute_backend.clone(),
         cpu_pct: hb.cpu_pct,
         mem_used_mb: hb.mem_used_mb,
         mem_total_mb: hb.mem_total_mb,

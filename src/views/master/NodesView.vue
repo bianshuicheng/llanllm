@@ -195,6 +195,35 @@ const detailOpen = computed({
   },
 });
 
+// 远程诊断
+const diagDialog = ref(false);
+const diagText = ref("");
+const diagHostname = ref("");
+const diagLoading = ref(false);
+
+async function pullDiag(n: NodeView) {
+  diagHostname.value = n.hostname;
+  diagLoading.value = true;
+  diagDialog.value = true;
+  try {
+    const d = (await api.nodeRequest(n.id, "diag.collect", {})) as Record<string, unknown>;
+    diagText.value = JSON.stringify(d, null, 2);
+  } catch (e) {
+    diagText.value = `拉取失败：${e}`;
+  } finally {
+    diagLoading.value = false;
+  }
+}
+
+async function copyDiag() {
+  try {
+    await navigator.clipboard.writeText(diagText.value);
+    ElMessage.success("已复制到剪贴板");
+  } catch {
+    ElMessage.warning("复制失败，请手动选择文本复制");
+  }
+}
+
 function cpuText(n: NodeView): string {
   return n.cpu_pct != null ? `${n.cpu_pct.toFixed(0)}%` : "-";
 }
@@ -321,6 +350,11 @@ function gpuMemText(n: NodeView): string {
         <el-descriptions-item label="CPU 利用率">{{ cpuText(detail) }}</el-descriptions-item>
         <el-descriptions-item label="内存">{{ memText(detail) }}</el-descriptions-item>
         <el-descriptions-item label="网络">{{ netText(detail) }}</el-descriptions-item>
+        <el-descriptions-item label="计算后端" :span="2">
+          <span :style="detail.compute_backend?.includes('Vulkan') ? 'color: var(--el-color-success)' : ''">
+            {{ detail.compute_backend || "未知（等待 rpc 日志）" }}
+          </span>
+        </el-descriptions-item>
         <el-descriptions-item label="RPC 端口">{{ detail.rpc_port }}</el-descriptions-item>
         <el-descriptions-item label="版本">{{ detail.version }}</el-descriptions-item>
         <el-descriptions-item label="在线状态">
@@ -332,7 +366,29 @@ function gpuMemText(n: NodeView): string {
       </el-descriptions>
       <p class="hint" style="margin-top: 10px">
         数据来自被控端心跳（每 2 秒刷新）。核显的显存为共享系统内存额度，无独立利用率接口（显示 —）。
+        「计算后端」来自 rpc-server 日志：Vulkan 后有设备名 = GPU 在算；显示 CPU = 没在用 GPU。
       </p>
+      <div style="margin-top: 10px">
+        <el-button
+          size="small"
+          type="primary"
+          plain
+          :disabled="!detail.online"
+          @click="pullDiag(detail)"
+        >
+          拉取完整诊断（rpc 日志 + 驱动探测）
+        </el-button>
+      </div>
+    </el-dialog>
+
+    <el-dialog v-model="diagDialog" :title="`「${diagHostname}」诊断信息`" width="720px">
+      <div v-loading="diagLoading" style="min-height: 80px">
+        <pre class="diag-pre">{{ diagText || "等待数据…" }}</pre>
+      </div>
+      <template #footer>
+        <el-button @click="copyDiag">复制全部</el-button>
+        <el-button type="primary" @click="diagDialog = false">关闭</el-button>
+      </template>
     </el-dialog>
 
     <el-dialog v-model="pairDialog" title="配对进行中" width="440px" :close-on-click-modal="false">
@@ -375,5 +431,18 @@ function gpuMemText(n: NodeView): string {
 .hint {
   color: var(--el-text-color-secondary);
   font-size: 12px;
+}
+.diag-pre {
+  background: var(--el-fill-color-light);
+  font-family: Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  padding: 10px 12px;
+  border-radius: 6px;
+  max-height: 420px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0;
 }
 </style>

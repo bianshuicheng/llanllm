@@ -45,6 +45,7 @@ pub async fn run_heartbeat(state: Arc<AgentState>) {
             vram_shared_mb: state.gpu.vram_shared_mb,
             gpu_util_pct: g.util_pct,
             gpu_mem_used_mb: g.mem_used_mb,
+            compute_backend: state.rpc.backend_summary(),
             version: crate::common::sysinfo::app_version(),
             master_id: master_id.clone(),
             rpc_port: state.rpc.port(),

@@ -62,6 +62,45 @@ impl RpcRunner {
         }
     }
 
+    /// 解析 rpc-server 日志，判定**实际计算后端**（Vulkan 设备名 或 CPU）。
+    /// rpc-server 启动时输出：
+    ///   load_backend: loaded Vulkan backend from ...\ggml-vulkan.dll   ← DLL 在
+    ///   ggml_vulkan: Found 1 Vulkan devices:                            ← ICD/驱动在
+    ///   ggml_vulkan: 0 = Intel(R) Iris(R) Xe Graphics (Intel...) | ...
+    /// 没有 "Found" 行 = 没有可用 Vulkan 设备（通常缺显卡驱动）→ 已回退 CPU。
+    pub fn backend_summary(&self) -> Option<String> {
+        let logs = self.logs.lock().unwrap().clone();
+        if logs.is_empty() {
+            return None;
+        }
+        let mut vk_dll_loaded = false;
+        let mut vk_device: Option<String> = None;
+        for line in &logs {
+            let l = line.to_lowercase();
+            if l.contains("load_backend: loaded vulkan backend") {
+                vk_dll_loaded = true;
+            }
+            // 设备行形如 "ggml_vulkan: 0 = Intel(R) Iris(R) Xe Graphics (Intel Corporation) | ..."
+            if l.contains("ggml_vulkan") && (l.contains(": 0 = ") || l.contains(": 1 = ")) {
+                if let Some(after_eq) = line.split("= ").nth(1) {
+                    let name = after_eq.split(" (").next().unwrap_or("").trim().to_string();
+                    if !name.is_empty() && vk_device.is_none() {
+                        vk_device = Some(name);
+                    }
+                }
+            }
+        }
+        if let Some(name) = vk_device {
+            Some(format!("Vulkan: {name}"))
+        } else if vk_dll_loaded {
+            Some("Vulkan 初始化失败 → CPU（通常缺显卡驱动或无 GPU）".into())
+        } else if logs.iter().any(|l| l.to_lowercase().contains("loaded cpu backend")) {
+            Some("CPU（未检测到 Vulkan 设备）".into())
+        } else {
+            None
+        }
+    }
+
     /// 启动（若已运行则直接返回 Ok(false)）
     pub fn ensure_running(self: &Arc<Self>, port: u16) -> Result<bool, String> {
         {

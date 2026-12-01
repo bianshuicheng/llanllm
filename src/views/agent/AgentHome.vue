@@ -172,6 +172,11 @@ onUnmounted(() => {
           <el-descriptions-item label="GPU 利用率">
             {{ st.gpu_util_pct != null ? `${st.gpu_util_pct}%` : st.gpu_kind === 'integrated' ? "—（核显无利用率接口）" : "-" }}
           </el-descriptions-item>
+          <el-descriptions-item label="计算后端">
+            <span :style="st.compute_backend?.includes('Vulkan') ? 'color: var(--el-color-success)' : ''">
+              {{ st.compute_backend || "-" }}
+            </span>
+          </el-descriptions-item>
           <el-descriptions-item label="本机 IP">{{ st.ips.join(" / ") }}</el-descriptions-item>
           <el-descriptions-item label="rpc-server">
             <el-tag :type="st.rpc_running ? 'success' : 'danger'" size="small">

@@ -51,6 +51,7 @@ pub fn run() {
                                 vram_shared_mb: None,
                                 gpu_util_pct: None,
                                 gpu_mem_used_mb: None,
+                                compute_backend: None,
                                 cpu_pct: None,
                                 mem_used_mb: None,
                                 mem_total_mb: None,

@@ -41,6 +41,9 @@ pub struct HeartbeatBase {
     pub gpu_util_pct: Option<u32>,
     #[serde(default)]
     pub gpu_mem_used_mb: Option<u64>,
+    /// 实际计算后端（rpc-server 日志解析）："Vulkan: 设备名" / "CPU..."
+    #[serde(default)]
+    pub compute_backend: Option<String>,
     #[serde(default)]
     pub version: String,
     /// 已配对的主控 id（未配对为 null）
