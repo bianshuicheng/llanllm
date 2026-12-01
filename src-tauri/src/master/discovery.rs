@@ -116,11 +116,22 @@ fn handle_packet(
         let mut nodes = state.nodes.lock().unwrap();
         let entry = nodes
             .entry(hb.id.clone())
-            .or_insert_with(|| crate::master::state::LiveNode {
-                info: info.clone(),
-                last_seen: Instant::now(),
-                paired: is_paired_in_db,
-                first_seen: Instant::now(),
+            .or_insert_with(|| {
+                // 新出现的心跳：从 DB 恢复手动开关状态（新节点默认参与）
+                let enabled = state
+                    .db
+                    .list_nodes()
+                    .into_iter()
+                    .find(|n| n.id == hb.id)
+                    .map(|n| n.enabled)
+                    .unwrap_or(true);
+                crate::master::state::LiveNode {
+                    info: info.clone(),
+                    last_seen: Instant::now(),
+                    paired: is_paired_in_db,
+                    first_seen: Instant::now(),
+                    enabled,
+                }
             });
         entry.info = info;
         entry.last_seen = Instant::now();

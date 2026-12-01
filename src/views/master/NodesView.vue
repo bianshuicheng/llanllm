@@ -73,6 +73,30 @@ async function removeNode(node: NodeView) {
   }
 }
 
+// 手动开关节点：是否参与推理
+async function toggleEnabled(node: NodeView, enabled: boolean) {
+  try {
+    const msg = await api.setNodeEnabled(node.id, enabled);
+    ElMessage.success(msg);
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+  refresh(true);
+}
+
+// 节点详情：rpc-server 启停（跨加密控制通道）
+async function rpcCtl(node: NodeView | null, method: "rpc.start" | "rpc.stop") {
+  if (!node) return;
+  try {
+    await api.nodeRequest(node.id, method, {});
+    ElMessage.success(
+      method === "rpc.start" ? "rpc-server 已启动/已在运行" : "rpc-server 已停止",
+    );
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
 async function allowFirewall() {
   try {
     const msg = await api.allowDiscoveryFirewall();
@@ -302,6 +326,19 @@ function gpuMemText(n: NodeView): string {
       <el-table-column label="网络" min-width="130">
         <template #default="{ row }">{{ netText(row) }}</template>
       </el-table-column>
+      <el-table-column label="参与推理" width="90">
+        <template #default="{ row }">
+          <el-switch
+            v-if="row.paired"
+            :model-value="row.enabled"
+            inline-prompt
+            active-text="参与"
+            inactive-text="停用"
+            @change="(v: boolean) => toggleEnabled(row, v)"
+          />
+          <span v-else class="hint">-</span>
+        </template>
+      </el-table-column>
       <el-table-column prop="version" label="版本" width="70" />
       <el-table-column label="配对" width="90">
         <template #default="{ row }">
@@ -368,7 +405,7 @@ function gpuMemText(n: NodeView): string {
         数据来自被控端心跳（每 2 秒刷新）。核显的显存为共享系统内存额度，无独立利用率接口（显示 —）。
         「计算后端」来自 rpc-server 日志：Vulkan 后有设备名 = GPU 在算；显示 CPU = 没在用 GPU。
       </p>
-      <div style="margin-top: 10px">
+      <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap">
         <el-button
           size="small"
           type="primary"
@@ -378,7 +415,16 @@ function gpuMemText(n: NodeView): string {
         >
           拉取完整诊断（rpc 日志 + 驱动探测）
         </el-button>
+        <el-button size="small" :disabled="!detail.online" @click="rpcCtl(detail, 'rpc.start')">
+          启动 rpc-server
+        </el-button>
+        <el-button size="small" :disabled="!detail.online" @click="rpcCtl(detail, 'rpc.stop')">
+          停止 rpc-server
+        </el-button>
       </div>
+      <p class="hint" style="margin-top: 6px">
+        rpc-server 的启停也可从本机被控端窗口操作；停用「参与推理」后主控启动推理时不会拨号该节点。
+      </p>
     </el-dialog>
 
     <el-dialog v-model="diagDialog" :title="`「${diagHostname}」诊断信息`" width="720px">

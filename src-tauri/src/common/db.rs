@@ -17,6 +17,8 @@ pub struct NodeRow {
     pub node_key: String,
     pub paired_at: i64,
     pub last_seen: i64,
+    /// 是否参与推理（手动开关；主控启动推理时只收集 enabled 且在线的节点）
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -120,6 +122,11 @@ impl Db {
                 last_used_at INTEGER);",
         )
         .map_err(|e| format!("初始化数据库失败: {e}"))?;
+        // v0.1.8：nodes 表新增 enabled 列（老库自动迁移；列已存在时忽略报错）
+        let _ = conn.execute(
+            "ALTER TABLE nodes ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
         Ok(Db { conn: Mutex::new(conn) })
     }
 
@@ -151,16 +158,18 @@ impl Db {
     pub fn upsert_node(&self, n: &NodeRow) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO nodes(id, hostname, last_ip, gpu, vram_total_mb, vram_free_mb, version, node_key, paired_at, last_seen)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            "INSERT INTO nodes(id, hostname, last_ip, gpu, vram_total_mb, vram_free_mb, version, node_key, paired_at, last_seen, enabled)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(id) DO UPDATE SET
                 hostname=excluded.hostname, last_ip=excluded.last_ip,
                 gpu=excluded.gpu, vram_total_mb=excluded.vram_total_mb,
                 vram_free_mb=excluded.vram_free_mb, version=excluded.version,
-                node_key=excluded.node_key, last_seen=excluded.last_seen",
+                node_key=excluded.node_key, last_seen=excluded.last_seen,
+                enabled=excluded.enabled",
             rusqlite::params![
                 n.id, n.hostname, n.last_ip, n.gpu, n.vram_total_mb,
-                n.vram_free_mb, n.version, n.node_key, n.paired_at, n.last_seen
+                n.vram_free_mb, n.version, n.node_key, n.paired_at, n.last_seen,
+                n.enabled as i64
             ],
         )
         .map_err(|e| format!("写入节点失败: {e}"))?;
@@ -170,7 +179,7 @@ impl Db {
     pub fn list_nodes(&self) -> Vec<NodeRow> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = match conn.prepare(
-            "SELECT id, hostname, last_ip, gpu, vram_total_mb, vram_free_mb, version, node_key, paired_at, last_seen FROM nodes",
+            "SELECT id, hostname, last_ip, gpu, vram_total_mb, vram_free_mb, version, node_key, paired_at, last_seen, COALESCE(enabled, 1) FROM nodes",
         ) {
             Ok(s) => s,
             Err(_) => return vec![],
@@ -188,6 +197,7 @@ impl Db {
                     node_key: r.get(7)?,
                     paired_at: r.get(8)?,
                     last_seen: r.get(9)?,
+                    enabled: r.get::<_, i64>(10)? != 0,
                 })
             })
             .unwrap_or_else(|_| panic!("节点查询"));
@@ -359,11 +369,17 @@ mod tests {
             node_key: "abcd".into(),
             paired_at: 1,
             last_seen: 2,
+            enabled: true,
         };
         db.upsert_node(&n).unwrap();
         let list = db.list_nodes();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].hostname, "pc-1");
+        assert!(list[0].enabled, "新节点默认参与推理");
+        // 手动禁用 → 持久化
+        let mut off = list[0].clone();
+        off.enabled = false;
+        db.upsert_node(&off).unwrap();
+        assert!(!db.list_nodes()[0].enabled);
         n_hostname_update(&db);
     }
 

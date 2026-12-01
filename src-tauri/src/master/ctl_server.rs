@@ -248,6 +248,7 @@ async fn do_pairing(
         node_key: hex::encode(node_key),
         paired_at: now,
         last_seen: now,
+        enabled: true, // 新配对节点默认参与推理
     };
     state.db.upsert_node(&row).map_err(|e| format!("保存节点失败: {e}"))?;
     {

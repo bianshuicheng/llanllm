@@ -21,6 +21,8 @@ export const api = {
     invoke<PinInfo>("create_pair_pin", { nodeId }),
   cancelPairPin: () => invoke<void>("cancel_pair_pin"),
   removeNode: (nodeId: string) => invoke<string>("remove_node", { nodeId }),
+  setNodeEnabled: (nodeId: string, enabled: boolean) =>
+    invoke<string>("set_node_enabled", { nodeId, enabled }),
   importModelDialog: () => invoke<ModelRow>("import_model_dialog"),
   importModel: (path: string) => invoke<ModelRow>("import_model", { path }),
   listModels: () => invoke<ModelRow[]>("list_models"),

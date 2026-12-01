@@ -19,6 +19,7 @@ export interface NodeView {
   version: string;
   online: boolean;
   paired: boolean;
+  enabled: boolean;
   ctl_port: number;
   rpc_port: number;
 }

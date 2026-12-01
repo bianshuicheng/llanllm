@@ -38,6 +38,8 @@ pub struct LiveNode {
     pub last_seen: Instant,
     pub first_seen: Instant,
     pub paired: bool,
+    /// 是否参与推理（主控手动开关，持久化在 DB）
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,6 +64,8 @@ pub struct NodeView {
     pub version: String,
     pub online: bool,
     pub paired: bool,
+    /// 是否参与推理（手动开关）
+    pub enabled: bool,
     pub ctl_port: u16,
     pub rpc_port: u16,
 }
@@ -217,6 +221,7 @@ impl AppState {
                 version: n.info.version.clone(),
                 online: n.last_seen.elapsed() < Duration::from_secs(7),
                 paired: n.paired,
+                enabled: n.enabled,
                 ctl_port: n.info.ctl_port,
                 rpc_port: n.info.rpc_port,
             })

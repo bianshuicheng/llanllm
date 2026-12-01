@@ -41,7 +41,7 @@ pub fn run() {
                         row.id.clone(),
                         state::LiveNode {
                             info: state::NodeInfo {
-                                id: row.id,
+                                id: row.id.clone(),
                                 hostname: row.hostname,
                                 ips: vec![row.last_ip.clone()],
                                 gpu: row.gpu.clone(),
@@ -64,6 +64,7 @@ pub fn run() {
                             last_seen: now,
                             first_seen: now,
                             paired: true,
+                            enabled: row.enabled,
                         },
                     );
                 }
@@ -100,6 +101,7 @@ pub fn run() {
             create_pair_pin,
             cancel_pair_pin,
             remove_node,
+            set_node_enabled,
             import_model_dialog,
             import_model,
             list_models,
@@ -235,6 +237,31 @@ pub fn remove_node(
     // 断开该节点的控制会话（被控发现连接失效后会自动重试，直到解除配对）
     state.ctl_sessions.lock().unwrap().remove(&node_id);
     Ok("已删除配对记录（被控端不会自动解除，如需彻底解绑请在被控端点「解除配对」）".into())
+}
+
+/// 手动开关节点：是否参与推理（持久化，下次启动推理生效）
+#[tauri::command]
+pub fn set_node_enabled(
+    state: State<'_, Arc<AppState>>,
+    node_id: String,
+    enabled: bool,
+) -> Result<String, String> {
+    let mut row = state
+        .db
+        .list_nodes()
+        .into_iter()
+        .find(|n| n.id == node_id)
+        .ok_or("节点不存在")?;
+    row.enabled = enabled;
+    state.db.upsert_node(&row)?;
+    if let Some(live) = state.nodes.lock().unwrap().get_mut(&node_id) {
+        live.enabled = enabled;
+    }
+    Ok(if enabled {
+        "已启用该节点参与推理（下次启动推理时生效）".to_string()
+    } else {
+        "已停用该节点（当前运行的推理不受影响，下次启动推理时不再包含它）".to_string()
+    })
 }
 
 // ———————— 模型 ————————
@@ -385,6 +412,17 @@ async fn collect_rpc_targets(state: &Arc<AppState>) -> Vec<String> {
     };
     let mut out = Vec::new();
     for (node_id, session) in sessions {
+        // 手动开关为「禁用」的节点不参与推理
+        let enabled = state
+            .nodes
+            .lock()
+            .unwrap()
+            .get(&node_id)
+            .map(|n| n.enabled)
+            .unwrap_or(true);
+        if !enabled {
+            continue;
+        }
         let fallback = format!(
             "{}:{}",
             session.peer_ip,
