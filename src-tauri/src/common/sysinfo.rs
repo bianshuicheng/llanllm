@@ -189,28 +189,52 @@ pub fn dxgi_gpus() -> Vec<GpuInfo> {
     vec![]
 }
 
-/// 主 GPU：NVIDIA 优先（有利用率数据），否则第一个非软件适配器。
+/// 虚拟显示驱动黑名单：远程控制/投屏软件装的显示驱动会被 DXGI/CIM 枚举为
+/// "显卡"（如 Mirage Driver = 远程桌面类软件），且常常排在真实 GPU 之前。
+const VIRTUAL_DISPLAY_PATTERNS: &[&str] = &[
+    "mirage", "virtual", "indirect", "parity", "spaced", "duet", "displaylink",
+    "splashtop", "todesk", "sunlogin", "anydesk", "teamviewer", "basic render",
+    "hyper-v", "remote", "ipv4", "vcp",
+];
+
+fn is_virtual_display(name: &str) -> bool {
+    let n = name.to_lowercase();
+    VIRTUAL_DISPLAY_PATTERNS.iter().any(|p| n.contains(p))
+}
+
+/// 主 GPU 选择：NVIDIA 优先（有利用率数据）→ 有真实专用显存的适配器 →
+/// 第一个非虚拟显示适配器 → CIM 兜底（同样过滤虚拟显示驱动）。
 pub fn gpu_info() -> GpuInfo {
     let gpus = dxgi_gpus();
-    gpus.into_iter()
-        .find(|g| {
+    let real: Vec<&GpuInfo> = gpus
+        .iter()
+        .filter(|g| {
             g.name
                 .as_deref()
-                .map(|n| n.contains("NVIDIA"))
+                .map(|n| !is_virtual_display(n))
                 .unwrap_or(false)
         })
+        .collect();
+    real.iter()
+        .find(|g| g.name.as_deref().map(|n| n.contains("NVIDIA")).unwrap_or(false))
         .or_else(|| {
-            let fallback = gpu_info_cim();
-            fallback.filter(|g| g.name.is_some()).or_else(|| {
-                dxgi_fallback_any()
-            })
+            // 有专用显存的优先（独显/大显存核显）；Mirage 类虚驱专用显存通常为 0
+            real.iter()
+                .find(|g| g.vram_dedicated_mb.unwrap_or(0) >= 256)
+                .or_else(|| real.first())
+                .map(|g| (*g).clone())
         })
+        .or_else(|| gpu_info_cim_filtered())
         .unwrap_or_default()
 }
 
-fn dxgi_fallback_any() -> Option<GpuInfo> {
-    // dxgi_gpus 已消费 vec；这里重新枚举取第一个
-    dxgi_gpus().into_iter().next()
+fn gpu_info_cim_filtered() -> Option<GpuInfo> {
+    gpu_info_cim().filter(|g| {
+        g.name
+            .as_deref()
+            .map(|n| !is_virtual_display(n))
+            .unwrap_or(false)
+    })
 }
 
 /// GPU 实时利用率：NVIDIA 用 nvidia-smi；核显无接口 → None（UI 显示 "—"）。
@@ -249,7 +273,7 @@ pub fn gpu_live_metrics() -> GpuLive {
 
 /// 非 NVIDIA 机器兜底：PowerShell 查 Win32_VideoController。
 fn gpu_info_cim() -> Option<GpuInfo> {
-    let ps = "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -and $_.Name -notmatch 'Basic|Hyper-V' } | Select-Object -First 1 Name,@{n='MB';e={[math]::Round($_.AdapterRAM/1MB)}} | ConvertTo-Json -Compress";
+    let ps = "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -and $_.Name -notmatch 'Basic|Hyper-V' } | Sort-Object -Property @{e={[math]::Round($_.AdapterRAM/1MB)}} -Descending | Select-Object -First 1 Name,@{n='MB';e={[math]::Round($_.AdapterRAM/1MB)}} | ConvertTo-Json -Compress";
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", ps])
         .creation_flags_hide_window()

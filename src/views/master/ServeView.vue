@@ -139,8 +139,11 @@ async function sendChat() {
   if (!text || chatting.value || !chatReady.value) return;
   chatInput.value = "";
   chat.value.push({ role: "user", content: text });
-  const reply: ChatMsg = { role: "assistant", content: "", reasoning: "", done: false };
-  chat.value.push(reply);
+  chat.value.push({ role: "assistant", content: "", reasoning: "", done: false });
+  // 关键：push 后必须取回数组里的 **reactive 代理对象**。
+  // 持有原始对象引用累加文字不会触发渲染——这正是
+  // 「思考/正文一次性全部出现」的根因（v0.1.5 前的 bug）。
+  const reply = chat.value[chat.value.length - 1] as ChatMsg;
   chatting.value = true;
   chatPhase.value = "thinking";
   abortController = new AbortController();
