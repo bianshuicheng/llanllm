@@ -97,6 +97,39 @@ async function rpcCtl(node: NodeView | null, method: "rpc.start" | "rpc.stop") {
   }
 }
 
+// 节点详情：远程设置计算 GPU（主控下发，被控存设置并重启 rpc）
+const detailGpu = ref<{ devices: { index: number; name: string }[]; current: number } | null>(null);
+const detailGpuLoading = ref(false);
+
+async function loadDetailGpu(n: NodeView) {
+  detailGpu.value = null;
+  detailGpuLoading.value = true;
+  try {
+    detailGpu.value = (await api.nodeRequest(n.id, "gpu.list", {})) as {
+      devices: { index: number; name: string }[];
+      current: number;
+    };
+  } catch {
+    detailGpu.value = null;
+  } finally {
+    detailGpuLoading.value = false;
+  }
+}
+
+async function setDetailGpu(index: number) {
+  if (!detail.value) return;
+  try {
+    await api.nodeRequest(detail.value.id, "gpu.set", { index });
+    ElMessage.success(
+      index >= 0
+        ? `已切换到 Vulkan#${index}，rpc-server 正在重启`
+        : "已切换为自动选择，rpc-server 正在重启",
+    );
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
 async function allowFirewall() {
   try {
     const msg = await api.allowDiscoveryFirewall();
@@ -212,6 +245,11 @@ function vramText(n: NodeView): string {
 
 // 详情弹窗
 const detail = ref<NodeView | null>(null);
+
+function openDetail(n: NodeView) {
+  detail.value = n;
+  loadDetailGpu(n);
+}
 const detailOpen = computed({
   get: () => !!detail.value,
   set: (v: boolean) => {
@@ -348,7 +386,7 @@ function gpuMemText(n: NodeView): string {
       </el-table-column>
       <el-table-column label="操作" width="220" fixed="right">
         <template #default="{ row }">
-          <el-button size="small" @click="detail = row">详情</el-button>
+          <el-button size="small" @click="openDetail(row)">详情</el-button>
           <el-button
             v-if="isUpdatable(row)"
             size="small"
@@ -393,8 +431,7 @@ function gpuMemText(n: NodeView): string {
           </span>
         </el-descriptions-item>
         <el-descriptions-item label="RPC 端口">{{ detail.rpc_port }}</el-descriptions-item>
-        <el-descriptions-item label="版本">{{ detail.version }}</el-descriptions-item>
-        <el-descriptions-item label="在线状态">
+        <el-descriptions-item label="版本">{{ detail.version }}</el-descriptions-item>        <el-descriptions-item label="在线状态">
           {{ detail.online ? "在线" : "离线（心跳超 7 秒）" }}
         </el-descriptions-item>
         <el-descriptions-item label="配对状态">
@@ -405,6 +442,26 @@ function gpuMemText(n: NodeView): string {
         数据来自被控端心跳（每 2 秒刷新）。核显的显存为共享系统内存额度，无独立利用率接口（显示 —）。
         「计算后端」来自 rpc-server 日志：Vulkan 后有设备名 = GPU 在算；显示 CPU = 没在用 GPU。
       </p>
+      <div style="margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+        <span class="hint" style="flex-shrink: 0">计算 GPU</span>
+        <el-select
+          v-loading="detailGpuLoading"
+          :model-value="detailGpu?.current ?? -1"
+          size="small"
+          style="width: 300px"
+          placeholder="等待 rpc 日志枚举设备…"
+          @change="(v: number) => setDetailGpu(v)"
+        >
+          <el-option label="自动（性能优先，专用显存大的优先）" :value="-1" />
+          <el-option
+            v-for="d in detailGpu?.devices || []"
+            :key="d.index"
+            :label="`Vulkan#${d.index} · ${d.name}`"
+            :value="d.index"
+          />
+        </el-select>
+        <span class="hint">多显卡机器选独显；被控端会自动重启 rpc-server</span>
+      </div>
       <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap">
         <el-button
           size="small"

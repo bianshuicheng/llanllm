@@ -25,6 +25,8 @@ pub fn push_log(state: &Arc<AppState>, app: &AppHandle, line: String) {
 /// 启动 llama-server。
 /// - `model_path`：gguf 绝对路径（任意位置）
 /// - `rpc_targets`：在线已配对节点 "ip:50052" 列表
+/// - `gpu_device`：-1 自动 / >=0 用 GGML_VK_VISIBLE_DEVICES 锁定本机 Vulkan 设备
+#[allow(clippy::too_many_arguments)]
 pub fn start_llama(
     app: AppHandle,
     state: Arc<AppState>,
@@ -34,6 +36,7 @@ pub fn start_llama(
     ngl: i32,
     port: u16,
     rpc_targets: Vec<String>,
+    gpu_device: i64,
 ) -> Result<(), String> {
     let mut guard = state.llama.lock().unwrap();
     if guard.is_some() {
@@ -62,6 +65,10 @@ pub fn start_llama(
     cmd.arg("--ctx-size").arg(ctx_size.to_string());
     cmd.arg("--host").arg("0.0.0.0");
     cmd.arg("--port").arg(port.to_string());
+    if gpu_device >= 0 {
+        // 锁定本机 Vulkan 设备（用户手动选择或自动选优结果）
+        cmd.env("GGML_VK_VISIBLE_DEVICES", gpu_device.to_string());
+    }
     cmd.env("LLAMA_CACHE", paths::cache_dir());
     cmd.current_dir(exe.parent().unwrap_or(std::path::Path::new(".")));
 
@@ -73,13 +80,18 @@ pub fn start_llama(
         &state,
         &app,
         format!(
-            "[启动] llama-server 模型={} rpc=[{}] ctx={} ngl={} port={} size={}",
+            "[启动] llama-server 模型={} rpc=[{}] ctx={} ngl={} port={} size={} GPU={}",
             model_path,
             if rpc_targets.is_empty() { "仅本机".to_string() } else { rpc_targets.join(",") },
             ctx_size,
             ngl,
             port,
-            format_bytes(md.len())
+            format_bytes(md.len()),
+            if gpu_device >= 0 {
+                format!("Vulkan#{}", gpu_device)
+            } else {
+                "自动".to_string()
+            }
         ),
     );
 

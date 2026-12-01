@@ -68,13 +68,7 @@ pub fn run() {
             if state.is_paired() {
                 let st = state.clone();
                 tauri::async_runtime::spawn(async move {
-                    let port = st.rpc_port_setting();
-                    match st.rpc.ensure_running(port) {
-                        Ok(true) => st.push_ui_log(format!("rpc-server 已自动启动（端口 {port}）")),
-                        Ok(false) => {}
-                        Err(e) => st.push_ui_log(format!("rpc-server 自动启动失败：{e}")),
-                    }
-                    st.emit_state();
+                    st.start_rpc_with_autopick();
                 });
             }
             Ok(())
@@ -91,6 +85,7 @@ pub fn run() {
             open_agent_cache_dir,
             set_agent_rpc_port,
             agent_autostart_set,
+            set_agent_gpu_device,
         ])
         .run(tauri::generate_context!())
         .expect("被控端启动失败");
@@ -105,7 +100,25 @@ pub fn get_role() -> String {
 pub fn agent_status(state: State<'_, Arc<AgentState>>) -> serde_json::Value {
     let mut v = state.status_view();
     if let Some(obj) = v.as_object_mut() {
-        obj.insert("autostart".into(), serde_json::json!(crate::common::autostart::is_enabled()));
+        obj.insert(
+            "autostart".into(),
+            serde_json::json!(crate::common::autostart::is_enabled()),
+        );
+        obj.insert(
+            "gpu_device".into(),
+            serde_json::json!(state.gpu_device()),
+        );
+        obj.insert(
+            "gpu_devices".into(),
+            serde_json::json!(
+                state
+                    .rpc
+                    .vulkan_devices()
+                    .into_iter()
+                    .map(|(i, n)| serde_json::json!({"index": i, "name": n}))
+                    .collect::<Vec<_>>()
+            ),
+        );
     }
     v
 }
@@ -145,12 +158,30 @@ pub fn unpair(state: State<'_, Arc<AgentState>>) -> Result<String, String> {
     Ok("已解除配对".into())
 }
 
+/// 被控端本机设置：计算 GPU 选择（-1 自动 / >=0 Vulkan 设备索引）
+#[tauri::command]
+pub fn set_agent_gpu_device(
+    state: State<'_, Arc<AgentState>>,
+    index: i64,
+) -> Result<String, String> {
+    state.set_gpu_device(index);
+    state.start_rpc_with_autopick();
+    Ok(format!(
+        "计算 GPU 已设置为 {}，rpc-server 已重启",
+        if index >= 0 {
+            format!("Vulkan 设备 #{index}")
+        } else {
+            "自动（性能优先）".to_string()
+        }
+    ))
+}
+
 #[tauri::command]
 pub fn rpc_restart(state: State<'_, Arc<AgentState>>) -> Result<String, String> {
     let port = state.rpc_port_setting();
     state.rpc.stop().ok();
     std::thread::sleep(std::time::Duration::from_millis(500));
-    match state.rpc.ensure_running(port) {
+    match state.rpc.ensure_running(port, state.gpu_device()) {
         Ok(true) => {
             state.push_ui_log(format!("rpc-server 已重启（端口 {port}）"));
             Ok(format!("rpc-server 已重启（端口 {port}）"))

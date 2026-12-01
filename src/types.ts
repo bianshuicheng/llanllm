@@ -84,6 +84,11 @@ export interface MasterInfo {
   metrics: SelfMetrics | null;
 }
 
+export interface GpuDeviceOption {
+  index: number;
+  name: string;
+}
+
 export interface AgentStatusView {
   id: string;
   hostname: string;
@@ -114,6 +119,8 @@ export interface AgentStatusView {
   runtime_ok: boolean;
   runtime_message: string;
   autostart: boolean;
+  gpu_device: number;
+  gpu_devices: GpuDeviceOption[];
 }
 
 export interface BootstrapToken {

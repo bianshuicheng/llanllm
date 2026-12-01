@@ -100,6 +100,15 @@ async function toggleAutostart(v: boolean) {
   }
 }
 
+async function setGpuDevice(index: number) {
+  try {
+    ElMessage.success(await api.setAgentGpuDevice(index));
+    refresh();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
 let timer: number | undefined;
 onMounted(() => {
   refresh();
@@ -203,6 +212,24 @@ onUnmounted(() => {
               @change="(v: boolean) => toggleAutostart(v)"
             />
           </span>
+        </div>
+        <div style="margin-top: 12px; display: flex; align-items: center; gap: 8px">
+          <span class="hint" style="flex-shrink: 0">计算 GPU</span>
+          <el-select
+            :model-value="st.gpu_device"
+            size="small"
+            style="width: 320px"
+            @change="(v: number) => setGpuDevice(v)"
+          >
+            <el-option label="自动（性能优先，专用显存大的优先）" :value="-1" />
+            <el-option
+              v-for="d in st.gpu_devices || []"
+              :key="d.index"
+              :label="`Vulkan#${d.index} · ${d.name}`"
+              :value="d.index"
+            />
+          </el-select>
+          <span class="hint">多显卡机器选独显可大幅提速；更改后自动重启 rpc-server</span>
         </div>
       </el-card>
 

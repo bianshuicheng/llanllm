@@ -6,7 +6,7 @@ use crate::common::paths;
 use crate::common::sysinfo::{gpu_live_metrics, GpuInfo, MetricsCollector};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,8 @@ pub struct AgentState {
     /// 长期有效（可被主控作废），不设本地 TTL。
     bootstrap: Mutex<Option<(String, String)>>,
     rpc_port_setting: AtomicU16,
+    /// 计算 GPU 选择：-1 = 自动（专用显存最大者优先），>=0 = Vulkan 设备索引
+    gpu_device: AtomicI64,
     ui_logs: Mutex<Vec<String>>,
     app: Mutex<Option<tauri::AppHandle>>,
     /// 广播发现到的主控：master_id → (ip, ctl_port)
@@ -65,6 +67,11 @@ impl AgentState {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(crate::common::protocol::RPC_PORT_DEFAULT);
 
+        let gpu_device = db
+            .get_setting("gpu_device_index")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(-1);
+
         Ok(AgentState {
             db,
             id,
@@ -77,6 +84,7 @@ impl AgentState {
             pending_pin: Mutex::new(None),
             bootstrap: Mutex::new(None),
             rpc_port_setting: AtomicU16::new(rpc_port),
+            gpu_device: AtomicI64::new(gpu_device),
             ui_logs: Mutex::new(Vec::new()),
             app: Mutex::new(None),
             discovered: Mutex::new(HashMap::new()),
@@ -264,6 +272,38 @@ impl AgentState {
         self.rpc_port_setting.load(Ordering::Relaxed)
     }
 
+    /// 计算 GPU 选择：-1 自动，>=0 为 Vulkan 设备索引
+    pub fn gpu_device(&self) -> i64 {
+        self.gpu_device.load(Ordering::Relaxed)
+    }
+
+    pub fn set_gpu_device(&self, idx: i64) {
+        self.gpu_device.store(idx, Ordering::Relaxed);
+        let _ = self.db.set_setting("gpu_device_index", &idx.to_string());
+    }
+
+    /// 启动 rpc-server 并附自动选优监视。
+    /// auto 模式（-1）下：等 rpc 日志出现 Vulkan 设备列表，若 device 0 不是
+    /// 「专用显存最大的独显」则自动切换并重启（用户手动设置过则跳过）。
+    pub fn start_rpc_with_autopick(self: &Arc<Self>) {
+        let port = self.rpc_port_setting();
+        let dev = self.gpu_device();
+        match self.rpc.ensure_running(port, dev) {
+            Ok(true) => self.push_ui_log(format!(
+                "rpc-server 已启动（端口 {port}，GPU {}）",
+                if dev >= 0 {
+                    format!("Vulkan#{dev}")
+                } else {
+                    "自动".to_string()
+                }
+            )),
+            Ok(false) => {}
+            Err(e) => self.push_ui_log(format!("rpc-server 启动失败：{e}")),
+        }
+        self.emit_state();
+        spawn_auto_gpu_pick(Arc::clone(self));
+    }
+
     pub fn set_rpc_port(&self, port: u16) {
         self.rpc_port_setting.store(port, Ordering::Relaxed);
         let _ = self.db.set_setting("rpc_port", &port.to_string());
@@ -385,6 +425,46 @@ impl AgentState {
             "ui_logs": self.ui_logs.lock().unwrap().clone(),
         })
     }
+}
+
+/// 自动选优监视器（后台）：只在 auto 模式（gpu_device=-1）下工作。
+/// rpc-server 打印 Vulkan 设备列表通常在启动后 1-3 秒；若 device 0 不是
+/// 「专用显存最大的独显」则自动切换并重启（用户手动设置过则尊重选择）。
+pub fn spawn_auto_gpu_pick(state: Arc<AgentState>) {
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..40 {
+            if state.gpu_device() >= 0 {
+                return;
+            }
+            let devs = state.rpc.vulkan_devices();
+            if !devs.is_empty() {
+                let best = crate::common::sysinfo::pick_auto_device(&devs);
+                if best != 0 {
+                    let name = devs
+                        .iter()
+                        .find(|(i, _)| *i == best)
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_default();
+                    state.set_gpu_device(best as i64);
+                    state.push_ui_log(format!(
+                        "检测到多显卡：已自动选择性能更强的 GPU「{name}」（可手动更改）"
+                    ));
+                    let port = state.rpc_port_setting();
+                    let _ = state.rpc.stop();
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    match state.rpc.ensure_running(port, best as i64) {
+                        Ok(_) => state.push_ui_log("rpc-server 已切换 GPU 重启".into()),
+                        Err(e) => state.push_ui_log(format!("切换 GPU 重启失败：{e}")),
+                    }
+                    state.emit_state();
+                } else {
+                    state.push_ui_log("多显卡检测：Vulkan 设备 0 已是性能优先的选择".into());
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
 }
 
 pub fn human_bytes(n: u64) -> String {

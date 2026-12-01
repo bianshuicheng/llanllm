@@ -14,6 +14,16 @@ const info = ref<{
 const dark = ref(false);
 const hfMirror = ref("https://huggingface.co");
 const autostart = ref(false);
+const gpuSel = ref<{ devices: { index: number; name: string }[]; current: number } | null>(null);
+
+async function setGpu(index: number) {
+  try {
+    ElMessage.success(await api.setMasterGpuDevice(index));
+    gpuSel.value = await api.masterGpuDevices();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
 
 async function toggleAutostart(v: boolean) {
   try {
@@ -102,6 +112,11 @@ onMounted(async () => {
   } catch {
     /* ignore */
   }
+  try {
+    gpuSel.value = await api.masterGpuDevices();
+  } catch {
+    /* ignore */
+  }
 });
 </script>
 
@@ -134,6 +149,24 @@ onMounted(async () => {
       <div class="row" style="margin-bottom: 12px">
         <span>开机自启（登录 Windows 后自动启动主控台）</span>
         <el-switch :model-value="autostart" @change="(v: boolean) => toggleAutostart(v)" />
+      </div>
+      <div class="row" style="margin-bottom: 12px">
+        <span>本机计算 GPU（多显卡机器默认撞核显会明显变慢）</span>
+        <el-select
+          :model-value="gpuSel?.current ?? -1"
+          size="small"
+          style="width: 300px"
+          placeholder="等待设备枚举…"
+          @change="(v: number) => setGpu(v)"
+        >
+          <el-option label="自动（性能优先，专用显存大的优先）" :value="-1" />
+          <el-option
+            v-for="d in gpuSel?.devices || []"
+            :key="d.index"
+            :label="`Vulkan#${d.index} · ${d.name}`"
+            :value="d.index"
+          />
+        </el-select>
       </div>
       <div class="row">
         <span>深色模式</span>

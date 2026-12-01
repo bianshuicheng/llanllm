@@ -24,6 +24,8 @@ pub struct RpcRunner {
     inner: Mutex<RpcInner>,
     port: AtomicU16,
     stopping: AtomicBool,
+    /// 最近一次启动使用的 GPU 选择（看护崩溃重启时沿用）
+    last_gpu_device: AtomicI64,
     logs: Mutex<Vec<String>>,
 }
 
@@ -36,6 +38,7 @@ impl RpcRunner {
             inner: Mutex::new(RpcInner::default()),
             port: AtomicU16::new(crate::common::protocol::RPC_PORT_DEFAULT),
             stopping: AtomicBool::new(false),
+            last_gpu_device: AtomicI64::new(-1),
             logs: Mutex::new(Vec::new()),
         }
     }
@@ -62,6 +65,40 @@ impl RpcRunner {
         }
     }
 
+    /// 解析 rpc-server 日志里的完整 Vulkan 设备列表（含原始索引）。
+    /// 设备行形如 "ggml_vulkan: 0 = Intel(R) UHD Graphics 630 (Intel Corporation) | ..."
+    /// —— 这是设置「计算 GPU」下拉与 GGML_VK_VISIBLE_DEVICES 的依据。
+    pub fn vulkan_devices(&self) -> Vec<(usize, String)> {
+        let logs = self.logs.lock().unwrap().clone();
+        let mut out: Vec<(usize, String)> = Vec::new();
+        for line in &logs {
+            let l = line.to_lowercase();
+            if !l.contains("ggml_vulkan") {
+                continue;
+            }
+            // "0 = Intel(R) ..."：冒号后的 "0 = " 是 Vulkan 原始索引
+            for marker in [": 0 = ", ": 1 = ", ": 2 = ", ": 3 = "] {
+                if let Some(pos) = line.to_lowercase().find(marker) {
+                    let rest = &line[pos + marker.len()..];
+                    let name = rest.split(" (").next().unwrap_or("").trim().to_string();
+                    let idx: usize = marker
+                        .trim_start_matches(": ")
+                        .trim_end_matches(" = ")
+                        .parse()
+                        .unwrap_or(usize::MAX);
+                    if !name.is_empty()
+                        && idx != usize::MAX
+                        && !out.iter().any(|(i, _)| *i == idx)
+                    {
+                        out.push((idx, name));
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|(i, _)| *i);
+        out
+    }
+
     /// 解析 rpc-server 日志，判定**实际计算后端**（Vulkan 设备名 或 CPU）。
     /// rpc-server 启动时输出：
     ///   load_backend: loaded Vulkan backend from ...\ggml-vulkan.dll   ← DLL 在
@@ -69,40 +106,33 @@ impl RpcRunner {
     ///   ggml_vulkan: 0 = Intel(R) Iris(R) Xe Graphics (Intel...) | ...
     /// 没有 "Found" 行 = 没有可用 Vulkan 设备（通常缺显卡驱动）→ 已回退 CPU。
     pub fn backend_summary(&self) -> Option<String> {
+        let devs = self.vulkan_devices();
+        if let Some((_, name)) = devs.first() {
+            return Some(format!("Vulkan: {name}"));
+        }
         let logs = self.logs.lock().unwrap().clone();
         if logs.is_empty() {
             return None;
         }
-        let mut vk_dll_loaded = false;
-        let mut vk_device: Option<String> = None;
-        for line in &logs {
-            let l = line.to_lowercase();
-            if l.contains("load_backend: loaded vulkan backend") {
-                vk_dll_loaded = true;
-            }
-            // 设备行形如 "ggml_vulkan: 0 = Intel(R) Iris(R) Xe Graphics (Intel Corporation) | ..."
-            if l.contains("ggml_vulkan") && (l.contains(": 0 = ") || l.contains(": 1 = ")) {
-                if let Some(after_eq) = line.split("= ").nth(1) {
-                    let name = after_eq.split(" (").next().unwrap_or("").trim().to_string();
-                    if !name.is_empty() && vk_device.is_none() {
-                        vk_device = Some(name);
-                    }
-                }
-            }
-        }
-        if let Some(name) = vk_device {
-            Some(format!("Vulkan: {name}"))
-        } else if vk_dll_loaded {
+        let vk_dll_loaded = logs
+            .iter()
+            .any(|l| l.to_lowercase().contains("load_backend: loaded vulkan backend"));
+        if vk_dll_loaded {
             Some("CPU — Vulkan DLL 在但初始化失败（装显卡驱动后重启可启用核显，详见诊断）".into())
-        } else if logs.iter().any(|l| l.to_lowercase().contains("loaded cpu backend")) {
+        } else if logs
+            .iter()
+            .any(|l| l.to_lowercase().contains("loaded cpu backend"))
+        {
             Some("CPU — 未检测到 Vulkan 设备（装显卡驱动后重启可启用核显，详见诊断）".into())
         } else {
             None
         }
     }
 
-    /// 启动（若已运行则直接返回 Ok(false)）
-    pub fn ensure_running(self: &Arc<Self>, port: u16) -> Result<bool, String> {
+    /// 启动（若已运行则直接返回 Ok(false)）。
+    /// `gpu_device`：-1 = 自动（Vulkan 默认顺序，可能撞上核显——启动后由
+    /// 自动选优监视器修正），>=0 = 用 GGML_VK_VISIBLE_DEVICES 锁定 Vulkan 设备。
+    pub fn ensure_running(self: &Arc<Self>, port: u16, gpu_device: i64) -> Result<bool, String> {
         {
             let mut inner = self.inner.lock().unwrap();
             if let Some(p) = inner.proc.as_mut() {
@@ -123,12 +153,22 @@ impl RpcRunner {
 
         let mut cmd = base_command(&exe);
         cmd.arg("-H").arg("0.0.0.0").arg("-p").arg(port.to_string()).arg("-c");
+        if gpu_device >= 0 {
+            // 锁定 Vulkan 设备（用户手动选择或自动选优结果）
+            cmd.env("GGML_VK_VISIBLE_DEVICES", gpu_device.to_string());
+        }
         cmd.env("LLAMA_CACHE", paths::cache_dir());
         cmd.current_dir(exe.parent().unwrap_or(std::path::Path::new(".")));
 
         let (child, managed) = spawn_managed(cmd)?;
+        self.last_gpu_device.store(gpu_device, Ordering::Relaxed);
+        let dev_note = if gpu_device >= 0 {
+            format!("GPU=Vulkan#{}", gpu_device)
+        } else {
+            "GPU=自动".to_string()
+        };
         self.push_log(format!(
-            "[启动] ggml-rpc-server -H 0.0.0.0 -p {port} -c pid={}",
+            "[启动] ggml-rpc-server -H 0.0.0.0 -p {port} -c {dev_note} pid={}",
             child.id().unwrap_or(0)
         ));
 
@@ -217,7 +257,11 @@ impl RpcRunner {
                 match restart {
                     Some(port) => {
                         tokio::time::sleep(Duration::from_secs(3)).await;
-                        if let Err(e) = this.ensure_running(port) {
+                        // 看护重启沿用崩溃前的 GPU 选择（0 沿用：由调用方状态决定）——
+                        // 看护任务持有不到 state，auto 修正器/用户手动设置已把结果
+                        // 写回 DB；这里用 last_gpu_device 记录的值。
+                        let dev = this.last_gpu_device.load(Ordering::Relaxed);
+                        if let Err(e) = this.ensure_running(port, dev) {
                             this.push_log(format!("[看护] 重启失败：{e}"));
                             break;
                         }

@@ -328,6 +328,43 @@ impl VulkanEnv {
     }
 }
 
+/// 自动选择最优 Vulkan 设备：与「专用显存最大的真实显卡」（独显优先）做名字匹配，
+/// 匹配不到则退而求其次（NVIDIA 优先，再退第一个）。
+/// 核显共享内存带宽远低于独显专用显存——这就是「默认跑了核显明显变慢」的原因。
+pub fn pick_auto_device(devices: &[(usize, String)]) -> usize {
+    let normalize = |s: &str| s.to_lowercase().replace(['(', ')', ' ', '-', '(r)'], "");
+    let dgpus = dxgi_gpus();
+    // 专用显存最大的真实显卡（独显通常远大于核显共享）
+    let best_dxgi = dgpus
+        .iter()
+        .filter(|g| g.vram_dedicated_mb.unwrap_or(0) >= 256)
+        .max_by_key(|g| g.vram_dedicated_mb.unwrap_or(0));
+    if let Some(p) = best_dxgi {
+        if let Some(name) = &p.name {
+            let pn = normalize(name);
+            if let Some((idx, _)) = devices
+                .iter()
+                .find(|(_, vn)| {
+                    let n = normalize(vn);
+                    n.contains(&pn) || pn.contains(&n)
+                })
+            {
+                return *idx;
+            }
+        }
+    }
+    // 兜底：独显特征名优先，再退第一个
+    devices
+        .iter()
+        .find(|(_, n)| {
+            let n = n.to_lowercase();
+            n.contains("nvidia") || n.contains("radeon") || n.contains("arc")
+        })
+        .or_else(|| devices.first())
+        .map(|(i, _)| *i)
+        .unwrap_or(0)
+}
+
 /// GPU 实时利用率：NVIDIA 用 nvidia-smi；核显无接口 → None（UI 显示 "—"）。
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct GpuLive {

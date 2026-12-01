@@ -156,12 +156,14 @@ async fn try_pair(
         let st = Arc::clone(state);
         tauri::async_runtime::spawn(async move {
             let port = st.rpc_port_setting();
-            match st.rpc.ensure_running(port) {
+            match st.rpc.ensure_running(port, st.gpu_device()) {
                 Ok(true) => st.push_ui_log(format!("rpc-server 已启动（端口 {port}）")),
                 Ok(false) => {}
                 Err(e) => st.push_ui_log(format!("rpc-server 启动失败：{e}")),
             }
             st.emit_state();
+            // auto 模式下启动自动选优监视（多显卡机器锁定独显）
+            crate::agent::state::spawn_auto_gpu_pick(st);
         });
     }
     {
@@ -288,7 +290,9 @@ async fn serve_session(
     }
 }
 
-/// breakaway 静默安装更新包（被控已是管理员，零 UAC）。
+/// 静默覆盖安装更新包（被控已是管理员，零 UAC、零卸载步骤）。
+/// /UPDATE：NSIS 模板在 update 模式下跳过「卸载旧版」直接覆盖安装，
+/// config.json / 配对数据全部保留，装完钩子自动重启新版本。
 /// 返回 Err 时调用方回退 UAC 提权。
 fn install_silently(path: &std::path::Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -296,7 +300,7 @@ fn install_silently(path: &std::path::Path) -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     let out = Command::new(path)
-        .arg("/S")
+        .args(["/S", "/UPDATE"])
         .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
         .output()
         .map_err(|e| format!("启动安装器失败: {e}"))?;
@@ -340,7 +344,7 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u16)
                 .unwrap_or_else(|| state.rpc_port_setting());
-            match state.rpc.ensure_running(port) {
+            match state.rpc.ensure_running(port, state.gpu_device()) {
                 Ok(true) => CtlResponse::ok(id, serde_json::json!({"started": true, "port": port})),
                 Ok(false) => CtlResponse::ok(id, serde_json::json!({"started": false, "port": port})),
                 Err(e) => CtlResponse::err(id, 500, e),
@@ -418,6 +422,47 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
                 }
                 Err(e) => CtlResponse::err(id, 500, e),
             }
+        }
+        // —— 计算 GPU 选择（主控可远程控制） ——
+        "gpu.list" => {
+            let devs: Vec<serde_json::Value> = state
+                .rpc
+                .vulkan_devices()
+                .into_iter()
+                .map(|(i, n)| serde_json::json!({"index": i, "name": n}))
+                .collect();
+            CtlResponse::ok(id, serde_json::json!({
+                "devices": devs,
+                "current": state.gpu_device(),
+            }))
+        }
+        "gpu.set" => {
+            let idx = req
+                .params
+                .get("index")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
+            state.set_gpu_device(idx);
+            // 重启 rpc 使选择生效
+            let port = state.rpc_port_setting();
+            let _ = state.rpc.stop();
+            let st = Arc::clone(state);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                match st.rpc.ensure_running(port, idx) {
+                    Ok(_) => st.push_ui_log(format!(
+                        "计算 GPU 已切换（{}），rpc-server 已重启",
+                        if idx >= 0 {
+                            format!("Vulkan#{idx}")
+                        } else {
+                            "自动".to_string()
+                        }
+                    )),
+                    Err(e) => st.push_ui_log(format!("切换 GPU 重启失败：{e}")),
+                }
+                st.emit_state();
+            });
+            CtlResponse::ok(id, serde_json::json!({"applied": idx}))
         }
         // —— 被控端更新：主控分块推送安装包（走本加密通道，每块 ≤512KB） ——
         "update.begin" => {

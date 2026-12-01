@@ -126,6 +126,8 @@ pub fn run() {
             autostart_status,
             autostart_set,
             push_agent_update,
+            set_master_gpu_device,
+            master_gpu_devices,
             hf_list_files,
             hf_download,
             hf_cancel,
@@ -391,6 +393,119 @@ pub fn open_dir(path: String) -> Result<(), String> {
     Ok(())
 }
 
+// ———————— 本机计算 GPU 选择 ————————
+
+/// llama-server --list-devices 解析（Vulkan 设备列表，含索引）。
+/// 输出行形如 "  Vulkan0: NVIDIA GeForce RTX ... (vram: ...)"；
+/// 带结果缓存（60s TTL），避免设置页轮询时反复枚举。
+fn llama_devices() -> Vec<(usize, String)> {
+    use std::sync::Mutex as StdMutex;
+    use std::time::Instant;
+    static CACHE: StdMutex<Option<(Instant, Vec<(usize, String)>)>> = StdMutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((t, v)) = guard.as_ref() {
+            if t.elapsed().as_secs() < 60 {
+                return v.clone();
+            }
+        }
+    }
+    let mut devs: Vec<(usize, String)> = Vec::new();
+    if let Some(dir) = paths::runtime_dir() {
+        let exe = dir.join("llama-server.exe");
+        if exe.exists() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--list-devices");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    let mut fallback_idx = 0usize;
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let l = line.to_lowercase();
+                        if !l.contains("vulkan") {
+                            continue;
+                        }
+                        // 优先取引号内名称（llama.cpp 某些版本带引号）
+                        let name = if let Some(a) = line.find('"') {
+                            line[a + 1..].split('"').next().unwrap_or("").trim().to_string()
+                        } else if let Some(pos) = l.find(": ") {
+                            line[pos + 2..]
+                                .split(" (")
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string()
+                        } else {
+                            continue;
+                        };
+                        // 索引：VulkanN → N；否则按出现顺序
+                        let idx = l
+                            .split("vulkan")
+                            .nth(1)
+                            .and_then(|r| {
+                                r.chars()
+                                    .take_while(|c| c.is_ascii_digit())
+                                    .collect::<String>()
+                                    .parse::<usize>()
+                                    .ok()
+                            })
+                            .unwrap_or(fallback_idx);
+                        if !name.is_empty() && !devs.iter().any(|(i, _)| *i == idx) {
+                            devs.push((idx, name));
+                            fallback_idx = devs.len();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), devs.clone()));
+    }
+    devs
+}
+
+/// 当前本机计算 GPU 设置：-1 自动 / >=0 Vulkan 设备索引
+fn master_gpu_device(state: &Arc<AppState>) -> i64 {
+    state
+        .db
+        .get_setting("gpu_device_index")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(-1)
+}
+
+#[tauri::command]
+pub fn set_master_gpu_device(
+    state: State<'_, Arc<AppState>>,
+    index: i64,
+) -> Result<String, String> {
+    state.db.set_setting("gpu_device_index", &index.to_string())?;
+    Ok(format!(
+        "本机计算 GPU 已设置为 {}；下次启动推理服务时生效",
+        if index >= 0 {
+            format!("Vulkan 设备 #{index}")
+        } else {
+            "自动（性能优先）".to_string()
+        }
+    ))
+}
+
+#[tauri::command]
+pub fn master_gpu_devices(state: State<'_, Arc<AppState>>) -> serde_json::Value {
+    let _ = state;
+    serde_json::json!({
+        "devices": llama_devices()
+            .into_iter()
+            .map(|(i, n)| serde_json::json!({"index": i, "name": n}))
+            .collect::<Vec<_>>(),
+        "current": master_gpu_device(state),
+    })
+}
+
 // ———————— 推理服务 ————————
 
 /// 收集 RPC 拨号目标：对每个在线已配对节点发起一次 rpc.targets 询问，
@@ -498,6 +613,27 @@ pub async fn llama_start(
     // 自动收集所有在线已配对节点（真实连接 IP 优先）
     let targets: Vec<String> = collect_rpc_targets(state.inner()).await;
 
+    // 本机 GPU：手动选择优先；自动模式按「专用显存最大」选优（避免默认撞上核显）
+    let gpu_dev_raw = master_gpu_device(state.inner());
+    let gpu_device = if gpu_dev_raw >= 0 {
+        gpu_dev_raw
+    } else {
+        let devs = llama_devices();
+        if devs.is_empty() {
+            -1
+        } else {
+            let picked = crate::common::sysinfo::pick_auto_device(&devs);
+            if picked != 0 {
+                app.emit(
+                    "llama-log",
+                    format!("[自动] 多显卡检测：本机计算 GPU 选定 Vulkan#{picked}（专用显存优先）"),
+                )
+                .ok();
+            }
+            picked as i64
+        }
+    };
+
     llama::start_llama(
         app,
         state.inner().clone(),
@@ -507,6 +643,7 @@ pub async fn llama_start(
         ngl,
         port,
         targets,
+        gpu_device,
     )?;
     Ok(state.llama_status())
 }
