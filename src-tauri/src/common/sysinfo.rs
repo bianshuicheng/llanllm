@@ -206,8 +206,8 @@ fn is_virtual_display(name: &str) -> bool {
 /// 第一个非虚拟显示适配器 → CIM 兜底（同样过滤虚拟显示驱动）。
 pub fn gpu_info() -> GpuInfo {
     let gpus = dxgi_gpus();
-    let real: Vec<&GpuInfo> = gpus
-        .iter()
+    let real: Vec<GpuInfo> = gpus
+        .into_iter()
         .filter(|g| {
             g.name
                 .as_deref()
@@ -215,17 +215,24 @@ pub fn gpu_info() -> GpuInfo {
                 .unwrap_or(false)
         })
         .collect();
-    real.iter()
-        .find(|g| g.name.as_deref().map(|n| n.contains("NVIDIA")).unwrap_or(false))
-        .or_else(|| {
-            // 有专用显存的优先（独显/大显存核显）；Mirage 类虚驱专用显存通常为 0
-            real.iter()
-                .find(|g| g.vram_dedicated_mb.unwrap_or(0) >= 256)
-                .or_else(|| real.first())
-                .map(|g| (*g).clone())
-        })
-        .or_else(|| gpu_info_cim_filtered())
-        .unwrap_or_default()
+    // NVIDIA 优先
+    let nvidia = real
+        .iter()
+        .find(|g| g.name.as_deref().map(|n| n.contains("NVIDIA")).unwrap_or(false));
+    if let Some(nv) = nvidia {
+        return nv.clone();
+    }
+    // 有专用显存的优先（独显/大显存核显）；Mirage 类虚驱专用显存通常为 0
+    if let Some(g) = real
+        .iter()
+        .find(|g| g.vram_dedicated_mb.unwrap_or(0) >= 256)
+    {
+        return g.clone();
+    }
+    if let Some(g) = real.first() {
+        return g.clone();
+    }
+    gpu_info_cim_filtered().unwrap_or_default()
 }
 
 fn gpu_info_cim_filtered() -> Option<GpuInfo> {
