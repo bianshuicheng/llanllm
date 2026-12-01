@@ -2,7 +2,7 @@
 
 use crate::common::paths;
 use crate::common::proc::{base_command, spawn_managed};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

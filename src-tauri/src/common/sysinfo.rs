@@ -332,7 +332,7 @@ impl VulkanEnv {
 /// 匹配不到则退而求其次（NVIDIA 优先，再退第一个）。
 /// 核显共享内存带宽远低于独显专用显存——这就是「默认跑了核显明显变慢」的原因。
 pub fn pick_auto_device(devices: &[(usize, String)]) -> usize {
-    let normalize = |s: &str| s.to_lowercase().replace(['(', ')', ' ', '-', '(r)'], "");
+    let normalize = |s: &str| s.to_lowercase().replace(['(', ')', ' ', '-'], "");
     let dgpus = dxgi_gpus();
     // 专用显存最大的真实显卡（独显通常远大于核显共享）
     let best_dxgi = dgpus

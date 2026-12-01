@@ -502,7 +502,7 @@ pub fn master_gpu_devices(state: State<'_, Arc<AppState>>) -> serde_json::Value 
             .into_iter()
             .map(|(i, n)| serde_json::json!({"index": i, "name": n}))
             .collect::<Vec<_>>(),
-        "current": master_gpu_device(state),
+        "current": master_gpu_device(state.inner()),
     })
 }
 
