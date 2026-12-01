@@ -288,6 +288,28 @@ async fn serve_session(
     }
 }
 
+/// breakaway 静默安装更新包（被控已是管理员，零 UAC）。
+/// 返回 Err 时调用方回退 UAC 提权。
+fn install_silently(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let out = Command::new(path)
+        .arg("/S")
+        .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+        .output()
+        .map_err(|e| format!("启动安装器失败: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "安装器退出码 {}",
+            crate::common::elevate::explain_exit_code(out.status.code().unwrap_or(-1))
+        ))
+    }
+}
+
 async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
     let id = req.id.as_str();
     match req.method.as_str() {
@@ -459,13 +481,20 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
                 );
             }
             let path = session.path.clone();
-            state.push_ui_log("更新包接收完成，请在本机弹出的管理员确认框中点「是」以完成安装…".into());
-            // 提权静默安装；安装器会停止旧进程 → 覆盖 → 钩子自动启动新版本。
-            // 放后台线程：不阻塞控制会话（UAC 等待可能很久）。
+            state.push_ui_log("更新包接收完成，正在静默安装并自动重启（无需确认）…".into());
+            // 被控端 manifest 为 requireAdministrator：本进程已是管理员，
+            // 直接静默安装（零 UAC）。安装器必须 breakaway 脱离本进程的
+            // Job Object——它会 RmShutdown 杀掉被控，job 关闭时若安装器还在
+            // job 内会被一起杀掉，更新就会失败。仅在意外非提权环境回退 UAC。
             tauri::async_runtime::spawn_blocking(move || {
-                let r = crate::common::elevate::run_elevated_cmd(&path, "更新被控端");
-                if let Err(e) = r {
-                    eprintln!("[update] 提权安装失败: {e}");
+                match install_silently(&path) {
+                    Ok(()) => {}
+                    Err(direct_err) => {
+                        eprintln!("[update] 直接安装失败({direct_err})，回退 UAC 提权");
+                        if let Err(e) = crate::common::elevate::run_elevated_cmd(&path, "更新被控端") {
+                            eprintln!("[update] 提权安装失败: {e}");
+                        }
+                    }
                 }
             });
             CtlResponse::ok(id, serde_json::json!({"started": true}))

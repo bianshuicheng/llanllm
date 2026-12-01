@@ -129,3 +129,14 @@
 
 1. **流式「一次性全显示」根因修复**：Vue 响应性陷阱——`chat.value.push(reply)` 后持有的 `reply` 是**原始对象引用**而非 reactive 代理，流式期间对它累加文字不触发渲染；请求结束后 `chatting.value` 变更才触发一次渲染，此时读到已累积完的整段内容。修复：push 后取回数组内的代理对象再累加——思考/正文现在逐字实时显示 ✅
 2. **GPU 显示为 Mirage Driver 修复**：Mirage Driver 是远程控制软件安装的**虚拟显示驱动**，被 DXGI/CIM 枚举为显卡且常排在真实 GPU 之前（旧逻辑 CIM `Select -First 1` 恰好抓到它）。修复：虚拟显示驱动黑名单（mirage/duet/spacedesk/todesk/向日葵等 16 种模式）+ 优先选有真实专用显存（≥256MB）的适配器 + CIM 按显存降序 ✅
+
+### 追加 #10（2026-12-01，管理员常驻 + 更新零弹窗 + 版本历史澄清）
+
+> 原文：被控端运行时就要管理员权限，不要在尝试更新的时候再去要，被控端安装好后基本不会再动了。（附截图：资源监视器显示真实 GPU 是 Intel UHD Graphics，而节点列表显示 Mirage Driver。）
+
+**采纳情况（v0.1.6）：**
+
+1. **被控端启动即管理员**：为被控 exe 嵌入 `requireAdministrator` 应用清单（tauri-build `WindowsAttributes::app_manifest`，仅 agent feature）——手动启动/开机自启各确认一次 UAC，之后常驻管理员 ✅
+2. **更新零 UAC**：更新流程改为直接静默执行安装器（管理员子进程继承），失败才回退提权。关键坑：安装器必须 `CREATE_BREAKAWAY_FROM_JOB` 脱离被控的 Job Object（它会 RmShutdown 杀被控，job 关闭否则会把安装器一起杀）——Job 已加 `BREAKAWAY_OK` 标志 ✅
+3. **版本历史澄清**：在线更新是 v0.1.4 引入（v0.1.3 没有）。v0.1.4 之前的被控端**必须手动升级一次**（主控「导出被控端安装包」拷过去装），之后永享在线更新 ✅
+4. Mirage 截图佐证：真实 GPU 是 Intel UHD Graphics（核显）——v0.1.5 的虚拟驱动过滤后节点会正确显示 ✅

@@ -17,13 +17,17 @@ impl JobHandle {
     pub fn create() -> Result<Self, String> {
         use windows::Win32::System::JobObjects::{
             CreateJobObjectW, SetInformationJobObject, JobObjectExtendedLimitInformation,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
         unsafe {
             let handle = CreateJobObjectW(None, None)
                 .map_err(|e| format!("创建 Job Object 失败: {e}"))?;
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // BREAKAWAY_OK：允许子进程显式脱离 job——被控端更新时安装器必须
+            // breakaway（它会 RmShutdown 杀掉被控，job 关闭否则会把安装器一起杀）
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
             SetInformationJobObject(
                 handle,
                 JobObjectExtendedLimitInformation,
