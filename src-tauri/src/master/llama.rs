@@ -39,9 +39,9 @@ pub fn start_llama(
     rpc_targets: Vec<String>,
     start_nodes: Vec<String>,
     gpu_device: i64,
-    /// 计算模式：0 自动 / 1 CPU / 2 GPU
+    // 计算模式：0 自动 / 1 CPU / 2 GPU
     compute_mode: i64,
-    /// MCP server 配置文件路径（Cursor 兼容 JSON；空=不启用）
+    // MCP server 配置文件路径（Cursor 兼容 JSON；空=不启用）
     mcp_config_path: Option<String>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;

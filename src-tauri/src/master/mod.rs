@@ -591,7 +591,7 @@ pub async fn llama_start(
     ctx_size: u32,
     ngl: i32,
     port: u16,
-    /// 计算模式：0 自动 / 1 CPU / 2 GPU
+    // 计算模式：0 自动 / 1 CPU / 2 GPU
     compute_mode: Option<i64>,
 ) -> Result<state::LlamaStatusView, String> {
     // 运行时自检先行：干净机器缺 VC++ 运行库时给出明确中文原因，而不是黑盒失败
