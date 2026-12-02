@@ -186,7 +186,7 @@ onMounted(async () => {
           <el-option
             v-for="d in gpuSel?.devices || []"
             :key="d.index"
-            :label="`${d.backend || "Vulkan"}#${d.index} · ${d.name}`"
+            :label="`${d.backend || 'Vulkan'}#${d.index} · ${d.name}`"
             :value="d.index"
           />
         </el-select>

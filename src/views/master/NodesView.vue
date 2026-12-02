@@ -676,7 +676,7 @@ function gpuMemText(n: NodeView): string {
           <el-option
             v-for="d in detailGpu?.devices || []"
             :key="d.index"
-            :label="`${d.backend || "Vulkan"}#${d.index} · ${d.name}`"
+            :label="`${d.backend || 'Vulkan'}#${d.index} · ${d.name}`"
             :value="d.index"
           />
         </el-select>
