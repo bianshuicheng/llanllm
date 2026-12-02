@@ -56,8 +56,17 @@ jobs:
 
           # VC++ 运行库安装程序整包内置：安装器检测到系统缺库时静默装上
           # （安装钩子执行 /install /quiet /norestart），做到目标机器零依赖
-          Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" `
-            -OutFile src-tauri/binaries/runtime-master/vc_redist.x64.exe
+          # aka.ms 偶发响应中断——带重试（最多 3 次）
+          $redist_ok = $false
+          for ($i = 1; $i -le 3 -and -not $redist_ok; $i++) {
+            try {
+              Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" `
+                -OutFile src-tauri/binaries/runtime-master/vc_redist.x64.exe -TimeoutSec 300
+              $redist_ok = (Test-Path src-tauri/binaries/runtime-master/vc_redist.x64.exe) -and `
+                           ((Get-Item src-tauri/binaries/runtime-master/vc_redist.x64.exe).Length -gt 1MB)
+            } catch { Write-Host "vc_redist download attempt $i failed: $_"; Start-Sleep -Seconds 5 }
+          }
+          if (-not $redist_ok) { throw "failed to download vc_redist.x64.exe after 3 attempts" }
           Copy-Item src-tauri/binaries/runtime-master/vc_redist.x64.exe src-tauri/binaries/runtime-agent/
 
           # CUDA 后端：NVIDIA 卡首选 CUDA（比 Vulkan 快）。官方预编译包
