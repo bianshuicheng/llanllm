@@ -121,9 +121,11 @@ jobs:
           Write-Host "master installer: $dst = $size bytes"
           # v0.1.14：内置 CUDA 后端（ggml-cuda.dll ~160MB，静态链接 CUDA runtime），
           # 让 NVIDIA 卡自动走 CUDA 而非 Vulkan（用户要求）。预算相应上调。
-          if ($size -gt 280MB) { throw "master installer over 280MB budget" }
+          # CUDA 后端 160MB 在主控 runtime + 内嵌被控安装包中各一份（被控 N 卡也要 CUDA）
+          # 实测约 370MB——用户明确要求内置 CUDA 支持，接受该体积
+          if ($size -gt 450MB) { throw "master installer over 450MB budget" }
           $a = Get-ChildItem "src-tauri/target/release/bundle/nsis/LLM被控端_*.exe" | Select-Object -First 1
-          if ($a.Length -gt 260MB) { throw "agent installer over 260MB budget" }
+          if ($a.Length -gt 300MB) { throw "agent installer over 300MB budget" }
 
       - name: Release
         uses: softprops/action-gh-release@v2
