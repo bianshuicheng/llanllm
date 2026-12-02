@@ -105,6 +105,10 @@ pub fn agent_status(state: State<'_, Arc<AgentState>>) -> serde_json::Value {
             serde_json::json!(crate::common::autostart::is_enabled()),
         );
         obj.insert(
+            "is_admin".into(),
+            serde_json::json!(crate::common::sysinfo::is_elevated()),
+        );
+        obj.insert(
             "gpu_device".into(),
             serde_json::json!(state.gpu_device()),
         );

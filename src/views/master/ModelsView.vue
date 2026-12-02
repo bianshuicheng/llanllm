@@ -148,26 +148,39 @@ async function relocate(row: ModelRow) {
 }
 
 async function removeModel(row: ModelRow) {
+  // 评审 #6：默认只移出模型库（保留磁盘文件）——文件可能是用户在
+  // 其他工具里也在使用的原件；永久删除单独确认并展示完整路径与大小。
   try {
-    // confirm=同时删除文件 / cancel=仅删记录 / close=放弃
-    const action = await ElMessageBox.confirm(
-      `删除条目「${row.name}」？选择按钮决定是否同时删除磁盘文件。`,
-      "删除模型",
-      {
-        type: "warning",
-        confirmButtonText: "同时删除文件",
-        cancelButtonText: "仅删除记录",
-        distinguishCancelAndClose: true,
-      },
-    )
-      .then(() => "confirm")
-      .catch((act) => act as string);
-    if (action === "close") return;
-    const msg = await api.removeModel(row.id, action === "confirm");
+    await ElMessageBox.confirm(
+      `从模型库移除「${row.name}」？磁盘文件保留在原位置，之后可重新导入。`,
+      "从模型库移除",
+      { type: "warning", confirmButtonText: "移除记录", cancelButtonText: "取消" },
+    );
+    const msg = await api.removeModel(row.id, false);
     ElMessage.success(msg);
     refresh();
   } catch (e) {
-    ElMessage.error(`删除失败：${e}`);
+    if (String(e) !== "cancel" && String(e) !== "close") ElMessage.error(`移除失败：${e}`);
+  }
+}
+
+async function deleteForever(row: ModelRow) {
+  try {
+    await ElMessageBox.confirm(
+      `永久删除磁盘文件（不可恢复）？\n\n路径：${row.path}\n大小：${fmtBytes(row.size)}\n\n若此文件被其他工具使用，请改用「移除记录」保留文件。`,
+      "永久删除磁盘文件",
+      {
+        type: "error",
+        confirmButtonText: "永久删除",
+        cancelButtonText: "取消",
+        confirmButtonClass: "el-button--danger",
+      },
+    );
+    const msg = await api.removeModel(row.id, true);
+    ElMessage.success(msg);
+    refresh();
+  } catch (e) {
+    if (String(e) !== "cancel" && String(e) !== "close") ElMessage.error(`删除失败：${e}`);
   }
 }
 
@@ -232,7 +245,7 @@ onUnmounted(() => {
           <el-tag v-else type="info">{{ row.status }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="170" fixed="right">
+      <el-table-column label="操作" width="190" fixed="right">
         <template #default="{ row }">
           <el-button
             v-if="row.status !== 'ok'"
@@ -243,7 +256,10 @@ onUnmounted(() => {
           >
             重新定位
           </el-button>
-          <el-button size="small" type="danger" plain @click="removeModel(row)">删除</el-button>
+          <el-button size="small" @click="removeModel(row)">移除记录</el-button>
+          <el-button size="small" type="danger" plain @click="deleteForever(row)">
+            删除文件
+          </el-button>
         </template>
       </el-table-column>
     </el-table>

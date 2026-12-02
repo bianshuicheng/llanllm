@@ -36,12 +36,21 @@ pub fn explain_exit_code(code: i32) -> String {
     }
 }
 
-/// Start-Process RunAs 提权运行某个程序并等待退出码。
-/// `arguments` 会原样拼在 -ArgumentList 里（调用方负责引号）。
-fn run_as(program: &str, arguments: &str, window_title: &str) -> Result<String, String> {
+/// 以管理员身份运行指定程序（可带参数）并等待退出码。
+/// 路径与参数经 Start-Process 单引号字符串传递（sanitize 已剥离引号字符）。
+fn run_as(program: &str, arguments: &[&str], window_title: &str) -> Result<String, String> {
+    let arglist = arguments
+        .iter()
+        .map(|a| format!("'{}'", a))
+        .collect::<Vec<_>>()
+        .join(",");
+    let arg_part = if arguments.is_empty() {
+        String::new()
+    } else {
+        format!(" -ArgumentList {arglist}")
+    };
     let inner = format!(
-        "$p = Start-Process {program} -Verb RunAs -PassThru -Wait -WindowStyle Hidden \
-         -ArgumentList {arguments}; \
+        "$p = Start-Process '{program}' -Verb RunAs -PassThru -Wait -WindowStyle Hidden{arg_part}; \
          exit $p.ExitCode"
     );
     let out = Command::new("powershell")
@@ -74,11 +83,18 @@ fn sanitize_path(p: &Path) -> Result<String, String> {
 /// 路径带引号：用户名/安装目录含空格时（如 C:\Users\Li Na\...）不加引号必然失败。
 pub fn run_elevated_cmd(script_path: &Path, window_title: &str) -> Result<String, String> {
     let script = sanitize_path(script_path)?;
-    run_as(
-        "cmd.exe",
-        &format!("'/c','\"{script}\"'"),
-        window_title,
-    )
+    run_as("cmd.exe", &["/c", &format!("\"{script}\"")], window_title)
+}
+
+/// 以管理员身份运行任意 exe（可带参数）——更新安装器静默安装用。
+/// **必须显式带 /S /UPDATE 等参数**：不带参数启动 NSIS 安装器会弹出完整向导窗口。
+pub fn run_elevated_program(
+    program: &Path,
+    args: &[&str],
+    window_title: &str,
+) -> Result<String, String> {
+    let program = sanitize_path(program)?;
+    run_as(&program, args, window_title)
 }
 
 /// 以管理员身份运行 PowerShell 脚本（复杂逻辑用）。
@@ -86,9 +102,7 @@ pub fn run_elevated_script(script_path: &Path, window_title: &str) -> Result<Str
     let script = sanitize_path(script_path)?;
     run_as(
         "powershell",
-        &format!(
-            "'-NoProfile','-ExecutionPolicy','Bypass','-File','\"{script}\"'"
-        ),
+        &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &format!("\"{script}\"")],
         window_title,
     )
 }

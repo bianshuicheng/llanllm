@@ -75,7 +75,7 @@ async function refresh() {
     models.value = await api.listModels();
     nodes.value = await api.getNodes();
     status.value = await api.llamaStatus();
-    if (!selectedModel.value) {
+    if (!selectedModel.value || !models.value.some((m) => m.id === selectedModel.value)) {
       const ok = models.value.find((m) => m.status === "ok");
       if (ok) selectedModel.value = ok.id;
     }
@@ -103,8 +103,8 @@ async function start() {
   }
   try {
     status.value = await api.llamaStart(selectedModel.value, ctxSize.value, ngl.value, port.value);
-    chat.value = [];
     nodeProgress.value = [];
+    // 不清空聊天：历史对话是持久的，与推理服务启停解耦（评审 #7）
     ElMessage.success("推理服务已启动，正在加载模型…");
   } catch (e) {
     ElMessage.error(String(e));
@@ -134,7 +134,7 @@ function historyPayload() {
     .map((m) => ({ role: m.role as string, content: m.content }));
 }
 
-async function sendChat() {
+async function sendChat(retried = false) {
   const text = chatInput.value.trim();
   if (!text || chatting.value || !chatReady.value) return;
   chatInput.value = "";
@@ -155,7 +155,8 @@ async function sendChat() {
     temperature: 0.7,
     stream: true,
   };
-  const kwargs = chatTemplateKwargs();
+  // 重试轮（模型不支持思考参数）不再携带思考参数
+  const kwargs = retried ? null : chatTemplateKwargs();
   if (kwargs) body.chat_template_kwargs = kwargs;
 
   try {
@@ -166,16 +167,15 @@ async function sendChat() {
       signal: abortController.signal,
     });
     if (!resp.ok || !resp.body) {
-      // 思考参数不被当前模型支持时降级重试一次
-      if (kwargs && (resp.status === 400 || resp.status === 500)) {
-        delete body.chat_template_kwargs;
-        thinkingEnabled.value = true;
-        thinkingBudget.value = 0;
-        ElMessage.warning("当前模型不支持思考参数，已按默认方式重试");
-        chat.value.pop();
+      // 思考参数不被当前模型支持：**真实重发一次**（不带思考参数），而不是
+      // 只改文案让用户重新输入（评审 #7：重试复用同一轮）
+      if (!retried && kwargs && (resp.status === 400 || resp.status === 500)) {
+        chat.value.splice(-2, 2); // 移除本轮 user + assistant 占位
         chatInput.value = text;
         chatting.value = false;
         chatPhase.value = "";
+        ElMessage.warning("当前模型不支持思考参数，已自动以默认方式重发");
+        await sendChat(true);
         return;
       }
       const t = await resp.text().catch(() => "");
@@ -269,6 +269,8 @@ onMounted(async () => {
   pollTimer = window.setInterval(async () => {
     try {
       status.value = await api.llamaStatus();
+      // KeepAlive 下从模型页导入新模型后，返回本页模型下拉要能立刻看到（评审 #4）
+      models.value = await api.listModels();
     } catch {
       /* ignore */
     }
@@ -307,6 +309,14 @@ onUnmounted(() => {
             striped-flow
             style="margin-bottom: 14px"
           />
+          <div
+            v-if="status?.running && !chatReady && loadingPhase"
+            class="hint"
+            style="margin-bottom: 14px"
+          >
+            {{ loadingPhase.phase }} · 已耗时 {{ fmtUptime(status.uptime_s) }}（就绪判定来自
+            /health 探测，不是估算）
+          </div>
 
           <el-form label-width="110px" label-position="left">
             <el-form-item label="模型">

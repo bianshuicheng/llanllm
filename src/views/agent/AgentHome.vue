@@ -133,8 +133,8 @@ onUnmounted(() => {
       <span :class="['node-dot', st?.rpc_running ? 'online' : 'offline']" style="transform: scale(1.6)" />
     </div>
 
-    <!-- 未配对：PIN 输入 -->
-    <el-card v-if="!paired" shadow="never" style="margin-top: 14px">
+    <!-- 未配对：PIN 输入（安装包注入引导码时隐藏——自动配对进行中，评审 #9） -->
+    <el-card v-if="!paired && !st?.bootstrap_pending" shadow="never" style="margin-top: 14px">
       <template #header>加入主控</template>
       <p class="desc">
         1. 在主控端「节点管理」页点击本机对应的「配对」按钮，会显示 6 位 PIN。<br />
@@ -182,9 +182,14 @@ onUnmounted(() => {
             {{ st.gpu_util_pct != null ? `${st.gpu_util_pct}%` : st.gpu_kind === 'integrated' ? "—（核显无利用率接口）" : "-" }}
           </el-descriptions-item>
           <el-descriptions-item label="计算后端">
-            <span :style="st.compute_backend?.includes('Vulkan') ? 'color: var(--el-color-success)' : ''">
+            <span :style="st.compute_backend?.startsWith('Vulkan: ') ? 'color: var(--el-color-success)' : ''">
               {{ st.compute_backend || "-" }}
             </span>
+          </el-descriptions-item>
+          <el-descriptions-item label="管理员权限">
+            <el-tag :type="st.is_admin ? 'success' : 'warning'" size="small">
+              {{ st.is_admin ? "已提权 ✓" : "未提权（重启本程序后生效）" }}
+            </el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="本机 IP">{{ st.ips.join(" / ") }}</el-descriptions-item>
           <el-descriptions-item label="rpc-server">

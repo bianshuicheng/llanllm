@@ -121,6 +121,7 @@ export interface AgentStatusView {
   autostart: boolean;
   gpu_device: number;
   gpu_devices: GpuDeviceOption[];
+  is_admin: boolean;
 }
 
 export interface BootstrapToken {

@@ -25,6 +25,7 @@ pub fn push_log(state: &Arc<AppState>, app: &AppHandle, line: String) {
 /// 启动 llama-server。
 /// - `model_path`：gguf 绝对路径（任意位置）
 /// - `rpc_targets`：在线已配对节点 "ip:50052" 列表
+/// - `start_nodes`：本次参与的节点 id 清单（加载进度按本次运行展示）
 /// - `gpu_device`：-1 自动 / >=0 用 GGML_VK_VISIBLE_DEVICES 锁定本机 Vulkan 设备
 #[allow(clippy::too_many_arguments)]
 pub fn start_llama(
@@ -36,6 +37,7 @@ pub fn start_llama(
     ngl: i32,
     port: u16,
     rpc_targets: Vec<String>,
+    start_nodes: Vec<String>,
     gpu_device: i64,
 ) -> Result<(), String> {
     let mut guard = state.llama.lock().unwrap();
@@ -106,6 +108,7 @@ pub fn start_llama(
         ctx_size,
         ngl,
         rpc_targets,
+        start_nodes,
     };
     *guard = Some(proc);
     drop(guard);

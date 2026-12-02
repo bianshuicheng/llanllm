@@ -244,6 +244,21 @@ fn gpu_info_cim_filtered() -> Option<GpuInfo> {
     })
 }
 
+/// 当前进程是否以管理员身份运行（启动后缓存；提权状态进程生命周期内不变）。
+/// 被控端 UI 显示「管理员权限」状态，让 requireAdministrator 清单的效果可验证。
+pub fn is_elevated() -> bool {
+    static ELEV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEV.get_or_init(|| {
+        let ps = "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .creation_flags_hide_window()
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "True")
+            .unwrap_or(false)
+    })
+}
+
 /// Vulkan 运行环境探测：loader（vulkan-1.dll）+ 已注册 ICD 列表 + GPU 驱动版本。
 /// **ICD 缺失 = 显卡驱动没装（或只有 Windows 基本显示驱动）**——
 /// 这是「核显不参与运算、共享显存零占用」的第一大根因：

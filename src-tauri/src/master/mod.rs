@@ -508,36 +508,27 @@ pub fn master_gpu_devices(state: State<'_, Arc<AppState>>) -> serde_json::Value 
 
 // ———————— 推理服务 ————————
 
-/// 收集 RPC 拨号目标：对每个在线已配对节点发起一次 rpc.targets 询问，
-/// 优先用控制会话的真实对端 IP（多网卡机器上比心跳 IP 列表可靠），
-/// 问不通（节点恰好断线等）回退到会话对端 IP。同时刷新节点的显存占用。
-async fn collect_rpc_targets(state: &Arc<AppState>) -> Vec<String> {
-    let sessions: Vec<(String, Arc<crate::master::ctl_server::CtlSession>)> = {
+/// 收集 RPC 拨号目标：对每个在线已配对且启用的节点发起 rpc.targets 询问，
+/// 优先用控制会话的真实对端 IP；问不通回退会话对端 IP。
+/// 返回 (node_id, "ip:port") —— node_id 用于「本次运行节点清单」（加载进度按本次运行展示）。
+async fn collect_rpc_targets(state: &Arc<AppState>) -> Vec<(String, String)> {
+    let sessions: Vec<(String, String, Arc<crate::master::ctl_server::CtlSession>)> = {
         let nodes = state.nodes.lock().unwrap();
         let sessions = state.ctl_sessions.lock().unwrap();
-        nodes
+        let mut out = Vec::new();
+        for n in nodes
             .values()
-            .filter(|n| n.paired && n.last_seen.elapsed() < std::time::Duration::from_secs(7))
-            .filter_map(|n| {
-                sessions
-                    .get(&n.info.id)
-                    .map(|s| (n.info.id.clone(), Arc::clone(s)))
-            })
-            .collect()
+            .filter(|n| n.paired && n.enabled && n.last_seen.elapsed() < std::time::Duration::from_secs(7))
+        {
+            if let Some(s) = sessions.get(&n.info.id) {
+                out.push((n.info.id.clone(), n.info.hostname.clone(), Arc::clone(s)));
+            }
+        }
+        out
     };
     let mut out = Vec::new();
-    for (node_id, session) in sessions {
-        // 手动开关为「禁用」的节点不参与推理
-        let enabled = state
-            .nodes
-            .lock()
-            .unwrap()
-            .get(&node_id)
-            .map(|n| n.enabled)
-            .unwrap_or(true);
-        if !enabled {
-            continue;
-        }
+    for (node_id, _hostname, session) in sessions {
+        // 手动开关为「禁用」的节点不参与推理（上面的 filter 已保证）
         let fallback = format!(
             "{}:{}",
             session.peer_ip,
@@ -573,7 +564,7 @@ async fn collect_rpc_targets(state: &Arc<AppState>) -> Vec<String> {
             _ => fallback,
         };
         if !target.starts_with(':') {
-            out.push(target);
+            out.push((node_id, target));
         }
     }
     out
@@ -610,8 +601,10 @@ pub async fn llama_start(
         });
     }
 
-    // 自动收集所有在线已配对节点（真实连接 IP 优先）
-    let targets: Vec<String> = collect_rpc_targets(state.inner()).await;
+    // 自动收集所有在线已配对且启用的节点（真实连接 IP 优先）
+    let collected = collect_rpc_targets(state.inner()).await;
+    let targets: Vec<String> = collected.iter().map(|(_, t)| t.clone()).collect();
+    let start_nodes: Vec<String> = collected.iter().map(|(id, _)| id.clone()).collect();
 
     // 本机 GPU：手动选择优先；自动模式按「专用显存最大」选优（避免默认撞上核显）
     let gpu_dev_raw = master_gpu_device(state.inner());
@@ -643,6 +636,7 @@ pub async fn llama_start(
         ngl,
         port,
         targets,
+        start_nodes,
         gpu_device,
     )?;
     Ok(state.llama_status())
@@ -665,9 +659,15 @@ pub fn llama_status(state: State<'_, Arc<AppState>>) -> state::LlamaStatusView {
 pub async fn llama_nodes_progress(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let (model_size, running) = {
+    // 只看**本次运行**的节点清单（评审：缓存可能来自上一次运行、
+    // 禁用/失联节点不应出现在本轮进度里）
+    let (model_size, running, start_nodes) = {
         let g = state.llama.lock().unwrap();
-        (g.as_ref().map(|p| p.model_size), g.is_some())
+        (
+            g.as_ref().map(|p| p.model_size),
+            g.is_some(),
+            g.as_ref().map(|p| p.start_nodes.clone()).unwrap_or_default(),
+        )
     };
     if !running {
         return Err("推理服务未运行".into());
@@ -677,23 +677,28 @@ pub async fn llama_nodes_progress(
         return Err("模型大小未知".into());
     }
     let sessions: Vec<(String, String, Arc<crate::master::ctl_server::CtlSession>)> = {
-        let nodes = state.nodes.lock().unwrap();
         let sessions = state.ctl_sessions.lock().unwrap();
-        nodes
-            .values()
-            .filter(|n| n.paired && n.last_seen.elapsed() < std::time::Duration::from_secs(7))
-            .filter_map(|n| {
-                sessions
-                    .get(&n.info.id)
-                    .map(|s| (n.info.id.clone(), n.info.hostname.clone(), Arc::clone(s)))
+        start_nodes
+            .iter()
+            .filter_map(|id| {
+                sessions.get(id).map(|s| {
+                    let host = state
+                        .nodes
+                        .lock()
+                        .unwrap()
+                        .get(id)
+                        .map(|n| n.info.hostname.clone())
+                        .unwrap_or_else(|| id.clone());
+                    (id.clone(), host, Arc::clone(s))
+                })
             })
             .collect()
     };
     let mut out = Vec::new();
-    for (id, hostname, s) in sessions {
+    for (id, hostname, session) in sessions {
         let pct = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            s.request("cache.info", serde_json::json!({})),
+            session.request("cache.info", serde_json::json!({})),
         )
         .await
         {

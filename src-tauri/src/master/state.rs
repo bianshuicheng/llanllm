@@ -96,6 +96,8 @@ pub struct LlamaProc {
     pub ctx_size: u32,
     pub ngl: i32,
     pub rpc_targets: Vec<String>,
+    /// 本次参与推理的节点 id 清单（加载进度按本次运行展示）
+    pub start_nodes: Vec<String>,
 }
 
 /// 模型加载进度（阶段式：权重分发无逐字节进度，按日志里程碑 + 时间估算）

@@ -528,15 +528,20 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
             let path = session.path.clone();
             state.push_ui_log("更新包接收完成，正在静默安装并自动重启（无需确认）…".into());
             // 被控端 manifest 为 requireAdministrator：本进程已是管理员，
-            // 直接静默安装（零 UAC）。安装器必须 breakaway 脱离本进程的
-            // Job Object——它会 RmShutdown 杀掉被控，job 关闭时若安装器还在
-            // job 内会被一起杀掉，更新就会失败。仅在意外非提权环境回退 UAC。
+            // 直接静默安装（零 UAC）。/UPDATE：跳过卸载直接覆盖安装，零窗口。
+            // 安装器必须 breakaway 脱离本进程的 Job Object——它会 RmShutdown
+            // 杀掉被控，job 关闭时若安装器还在 job 内会被一起杀掉。
+            // 回退路径同样带 /S /UPDATE：不带参数启动 NSIS 安装器会弹完整向导！
             tauri::async_runtime::spawn_blocking(move || {
                 match install_silently(&path) {
                     Ok(()) => {}
                     Err(direct_err) => {
                         eprintln!("[update] 直接安装失败({direct_err})，回退 UAC 提权");
-                        if let Err(e) = crate::common::elevate::run_elevated_cmd(&path, "更新被控端") {
+                        if let Err(e) = crate::common::elevate::run_elevated_program(
+                            &path,
+                            &["/S", "/UPDATE"],
+                            "更新被控端",
+                        ) {
                             eprintln!("[update] 提权安装失败: {e}");
                         }
                     }

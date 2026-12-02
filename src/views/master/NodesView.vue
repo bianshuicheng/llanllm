@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, listenEvent } from "../../api";
 import { fmtBps, gpuKindLabel } from "../../types";
-import type { NodeView, PinInfo } from "../../types";
+import type { BootstrapToken, NodeView, PinInfo } from "../../types";
 
 const nodes = ref<NodeView[]>([]);
 const loading = ref(false);
@@ -24,6 +24,12 @@ async function refresh(silent = false) {
     nodes.value = await api.getNodes();
     if (!masterVersion.value) {
       masterVersion.value = (await api.getMasterInfo()).version;
+    }
+    tokens.value = await api.listBootstrapTokens();
+    // 详情打开时按节点 id 刷新引用（评审 #5：避免心跳替换列表后详情显示旧值）
+    if (detail.value) {
+      const f = nodes.value.find((n) => n.id === detail.value!.id);
+      if (f) detail.value = f;
     }
     // 配对弹窗打开时轮询到目标已配对 → 自动收尾（事件不可靠时的兜底）
     if (pairDialog.value && pairingNodeId.value) {
@@ -101,35 +107,6 @@ async function rpcCtl(node: NodeView | null, method: "rpc.start" | "rpc.stop") {
 const detailGpu = ref<{ devices: { index: number; name: string }[]; current: number } | null>(null);
 const detailGpuLoading = ref(false);
 
-async function loadDetailGpu(n: NodeView) {
-  detailGpu.value = null;
-  detailGpuLoading.value = true;
-  try {
-    detailGpu.value = (await api.nodeRequest(n.id, "gpu.list", {})) as {
-      devices: { index: number; name: string }[];
-      current: number;
-    };
-  } catch {
-    detailGpu.value = null;
-  } finally {
-    detailGpuLoading.value = false;
-  }
-}
-
-async function setDetailGpu(index: number) {
-  if (!detail.value) return;
-  try {
-    await api.nodeRequest(detail.value.id, "gpu.set", { index });
-    ElMessage.success(
-      index >= 0
-        ? `已切换到 Vulkan#${index}，rpc-server 正在重启`
-        : "已切换为自动选择，rpc-server 正在重启",
-    );
-  } catch (e) {
-    ElMessage.error(String(e));
-  }
-}
-
 async function allowFirewall() {
   try {
     const msg = await api.allowDiscoveryFirewall();
@@ -144,6 +121,7 @@ const masterVersion = ref("");
 const updateDialog = ref(false);
 const updateNode = ref<NodeView | null>(null);
 const updateProgress = ref({ sent: 0, total: 0 });
+const updatePhase = ref<"pushing" | "waiting">("pushing");
 const updating = ref(false);
 
 function verKey(v: string): number[] {
@@ -164,7 +142,7 @@ function isUpdatable(n: NodeView): boolean {
 async function pushUpdate(n: NodeView) {
   try {
     await ElMessageBox.confirm(
-      `向「${n.hostname}」推送 v${masterVersion.value} 被控端更新？\n\n推送完成后被控端会弹出管理员确认框（UAC），确认后自动完成安装并重启；配对信息与设置会保留。`,
+      `向「${n.hostname}」推送 v${masterVersion.value} 被控端更新？\n\n全程静默：推送完成后被控端自动覆盖安装并重启，配对信息保留。若该节点正在参与推理，重启期间会短暂离线后自动恢复。`,
       "推送更新",
       { type: "warning" },
     );
@@ -173,12 +151,37 @@ async function pushUpdate(n: NodeView) {
   }
   updateNode.value = n;
   updateProgress.value = { sent: 0, total: 0 };
+  updatePhase.value = "pushing";
   updateDialog.value = true;
   updating.value = true;
   try {
-    const msg = await api.pushAgentUpdate(n.id);
-    ElMessage.success(msg);
+    await api.pushAgentUpdate(n.id);
+    // 版本核验（评审 #8：只有节点回报目标版本才显示「更新完成」）
+    updatePhase.value = "waiting";
+    const target = masterVersion.value;
+    let verified = false;
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      try {
+        const list = await api.getNodes();
+        const t = list.find((x) => x.id === n.id);
+        if (t && t.online && t.version === target) {
+          verified = true;
+          break;
+        }
+      } catch {
+        /* 忽略瞬时错误 */
+      }
+    }
     updateDialog.value = false;
+    if (verified) {
+      ElMessage.success(`「${n.hostname}」已更新到 v${target}（版本已核验）并重新上线`);
+    } else {
+      ElMessage.warning(
+        `推送完成，但 2 分钟内未收到节点回报的新版本——可能正在重启，请稍后在节点列表确认版本`,
+      );
+    }
+    refresh(true);
   } catch (e) {
     updateDialog.value = false;
     const msg = String(e);
@@ -249,6 +252,175 @@ const detail = ref<NodeView | null>(null);
 function openDetail(n: NodeView) {
   detail.value = n;
   loadDetailGpu(n);
+  loadDetailAutostart(n);
+}
+
+// —— 远程自启开关（评审 #8：详情补上「登录 Windows 后自动运行」并回读） ——
+const detailAutostart = ref<boolean | null>(null);
+const detailAutostartLoading = ref(false);
+
+async function loadDetailAutostart(n: NodeView) {
+  detailAutostart.value = null;
+  detailAutostartLoading.value = true;
+  try {
+    const r = (await api.nodeRequest(n.id, "autostart.get", {})) as { enabled: boolean };
+    detailAutostart.value = r.enabled;
+  } catch {
+    detailAutostart.value = null;
+  } finally {
+    detailAutostartLoading.value = false;
+  }
+}
+
+async function toggleDetailAutostart(v: boolean) {
+  if (!detail.value) return;
+  try {
+    const r = (await api.nodeRequest(detail.value.id, "autostart.set", { enabled: v })) as {
+      enabled: boolean;
+    };
+    detailAutostart.value = r.enabled;
+    ElMessage.success(r.enabled ? "该节点已开启开机自启" : "该节点已关闭开机自启");
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+// —— 导出被控端（从「缓存与维护」移入节点管理：添加电脑的入口就在这里） ——
+const exportDialog = ref(false);
+const exportLabel = ref("");
+const exporting = ref(false);
+const tokens = ref<BootstrapToken[]>([]);
+
+function openExportDialog() {
+  exportLabel.value = "";
+  exportDialog.value = true;
+}
+
+async function doExport() {
+  exporting.value = true;
+  try {
+    const msg = await api.exportAgentInstaller(exportLabel.value.trim() || undefined);
+    exportDialog.value = false;
+    ElMessageBox.alert(msg, "导出成功", { confirmButtonText: "好的" }).catch(() => {});
+    refresh(true);
+  } catch (e) {
+    if (String(e) !== "已取消") ElMessage.error(String(e));
+  } finally {
+    exporting.value = false;
+  }
+}
+
+function fmtTime(ts: number): string {
+  return new Date(ts * 1000).toLocaleString("zh-CN");
+}
+
+async function revokeToken(t: BootstrapToken) {
+  try {
+    await ElMessageBox.confirm(
+      `作废该引导码（${t.label || "无备注"}）？用它导出的安装包将无法自动入网；已装好并配对的节点不受影响。`,
+      "作废引导码",
+      { type: "warning" },
+    );
+    const msg = await api.revokeBootstrapToken(t.id);
+    ElMessage.success(msg);
+    refresh(true);
+  } catch {
+    /* 取消 */
+  }
+}
+
+// —— 显卡状态判定（评审 #1：不能用 contains("Vulkan")——"Vulkan DLL 在但
+// 初始化失败 → CPU" 的文案也含 Vulkan 字样，会被误标绿。结构化前缀判定） ——
+function backendOk(b: string | null | undefined): boolean {
+  return !!b && b.startsWith("Vulkan: ");
+}
+
+async function loadDetailGpu(n: NodeView) {
+  detailGpu.value = null;
+  detailGpuLoading.value = true;
+  try {
+    detailGpu.value = (await api.nodeRequest(n.id, "gpu.list", {})) as {
+      devices: { index: number; name: string }[];
+      current: number;
+    };
+  } catch {
+    detailGpu.value = null;
+  } finally {
+    detailGpuLoading.value = false;
+  }
+}
+
+async function setDetailGpu(index: number) {
+  if (!detail.value) return;
+  try {
+    await api.nodeRequest(detail.value.id, "gpu.set", { index });
+    ElMessage.success(
+      index >= 0
+        ? `已切换到 Vulkan#${index}，rpc-server 正在重启`
+        : "已切换为自动选择，rpc-server 正在重启",
+    );
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+// —— 诊断结论摘要（评审 #10：先给原因与下一步，原始 JSON 可展开） ——
+const diagDialog = ref(false);
+const diagText = ref("");
+const diagSummaryText = ref("");
+const diagHostname = ref("");
+const diagLoading = ref(false);
+
+function diagSummary(d: Record<string, unknown>): string {
+  const cb = String(d.compute_backend || "");
+  const ve = (d.vulkan_env || {}) as {
+    loader_present?: boolean;
+    intel_icd?: boolean;
+    icds?: string[];
+    gpu_name?: string;
+    gpu_driver_version?: string;
+  };
+  const lines: string[] = [];
+  if (backendOk(cb)) {
+    lines.push(`✅ GPU 正在参与计算（${cb}）`);
+  } else {
+    lines.push(`❌ 当前回退 CPU 计算（${cb || "未知"}）`);
+    if (ve.loader_present === false) {
+      lines.push("结论：系统缺 Vulkan loader → 升级 Windows 或安装系统更新");
+    } else if (!ve.icds || ve.icds.length === 0) {
+      lines.push(
+        "结论：显卡驱动缺 Vulkan 组件（ICD 未注册）→ 安装显卡厂商官方完整驱动后重启这台电脑",
+      );
+    } else {
+      lines.push(
+        "结论：驱动有 Vulkan ICD 但 rpc-server 枚举失败 → 查看下方 rpc 日志中 ggml_vulkan 行，或更新驱动",
+      );
+    }
+  }
+  lines.push(`显卡：${ve.gpu_name || d.gpu_detected ? String(ve.gpu_name || "（见下方原始数据）") : "?"}`);
+  lines.push(`驱动版本：${ve.gpu_driver_version || "未知"}`);
+  lines.push(
+    `Vulkan loader：${ve.loader_present ? "在" : "缺"} · 已注册 ICD：${ve.icds?.length ?? "?"} 个`,
+  );
+  lines.push(`管理员权限：${d.is_admin ? "已提权 ✓" : "未提权（重启被控端可获得）"}`);
+  lines.push(`被控版本：v${d.version || "?"}`);
+  return lines.join("\n");
+}
+
+async function pullDiag(n: NodeView) {
+  diagHostname.value = n.hostname;
+  diagLoading.value = true;
+  diagDialog.value = true;
+  try {
+    const d = (await api.nodeRequest(n.id, "diag.collect", {})) as Record<string, unknown>;
+    diagSummaryText.value = diagSummary(d);
+    diagText.value = JSON.stringify(d, null, 2);
+  } catch (e) {
+    diagSummaryText.value = "";
+    diagText.value = `拉取失败：${e}`;
+  } finally {
+    diagLoading.value = false;
+  }
 }
 const detailOpen = computed({
   get: () => !!detail.value,
@@ -257,30 +429,12 @@ const detailOpen = computed({
   },
 });
 
-// 远程诊断
-const diagDialog = ref(false);
-const diagText = ref("");
-const diagHostname = ref("");
-const diagLoading = ref(false);
-
-async function pullDiag(n: NodeView) {
-  diagHostname.value = n.hostname;
-  diagLoading.value = true;
-  diagDialog.value = true;
-  try {
-    const d = (await api.nodeRequest(n.id, "diag.collect", {})) as Record<string, unknown>;
-    diagText.value = JSON.stringify(d, null, 2);
-  } catch (e) {
-    diagText.value = `拉取失败：${e}`;
-  } finally {
-    diagLoading.value = false;
-  }
-}
-
 async function copyDiag() {
   try {
-    await navigator.clipboard.writeText(diagText.value);
-    ElMessage.success("已复制到剪贴板");
+    await navigator.clipboard.writeText(
+      diagSummaryText.value + "\n\n--- 原始数据 ---\n" + diagText.value,
+    );
+    ElMessage.success("已复制摘要与原始数据");
   } catch {
     ElMessage.warning("复制失败，请手动选择文本复制");
   }
@@ -341,28 +495,19 @@ function gpuMemText(n: NodeView): string {
           {{ row.online ? "在线" : "离线" }}
         </template>
       </el-table-column>
-      <el-table-column prop="hostname" label="主机名" min-width="120" />
-      <el-table-column prop="ip" label="IP" width="120" />
-      <el-table-column label="GPU" min-width="160">
+      <el-table-column prop="hostname" label="主机名" min-width="130" show-overflow-tooltip />
+      <el-table-column label="GPU" min-width="170">
         <template #default="{ row }">
           {{ row.gpu || "未检测到" }}
           <el-tag v-if="row.gpu_kind === 'integrated'" size="small" type="info">核显</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="显存" min-width="130">
-        <template #default="{ row }">{{ vramText(row) }}</template>
-      </el-table-column>
-      <el-table-column label="CPU" width="70">
-        <template #default="{ row }">{{ cpuText(row) }}</template>
-      </el-table-column>
-      <el-table-column label="内存" min-width="120">
-        <template #default="{ row }">{{ memText(row) }}</template>
-      </el-table-column>
-      <el-table-column label="GPU 利用率" width="90">
-        <template #default="{ row }">{{ gpuUtilText(row) }}</template>
-      </el-table-column>
-      <el-table-column label="网络" min-width="130">
-        <template #default="{ row }">{{ netText(row) }}</template>
+      <el-table-column label="计算后端" min-width="170">
+        <template #default="{ row }">
+          <span :style="backendOk(row.compute_backend) ? 'color: var(--el-color-success); font-weight: 600' : 'color: var(--el-color-danger)'">
+            {{ row.compute_backend || "-" }}
+          </span>
+        </template>
       </el-table-column>
       <el-table-column label="参与推理" width="90">
         <template #default="{ row }">
@@ -377,14 +522,13 @@ function gpuMemText(n: NodeView): string {
           <span v-else class="hint">-</span>
         </template>
       </el-table-column>
-      <el-table-column prop="version" label="版本" width="70" />
-      <el-table-column label="配对" width="90">
+      <el-table-column label="资源" min-width="150">
         <template #default="{ row }">
-          <el-tag v-if="row.paired" type="success">已配对</el-tag>
-          <el-tag v-else type="info">未配对</el-tag>
+          CPU {{ cpuText(row) }} · 内存 {{ memText(row) }}
+          <div class="hint">{{ netText(row) }}</div>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="220" fixed="right">
+      <el-table-column label="操作" width="200" fixed="right">
         <template #default="{ row }">
           <el-button size="small" @click="openDetail(row)">详情</el-button>
           <el-button
@@ -397,6 +541,9 @@ function gpuMemText(n: NodeView): string {
           >
             更新
           </el-button>
+          <el-button v-if="row.paired" size="small" type="danger" plain @click="removeNode(row)">
+            删除
+          </el-button>
           <el-button
             v-if="!row.paired"
             size="small"
@@ -406,12 +553,76 @@ function gpuMemText(n: NodeView): string {
           >
             配对
           </el-button>
-          <el-button v-if="row.paired" size="small" type="danger" plain @click="removeNode(row)">
-            删除
-          </el-button>
         </template>
       </el-table-column>
     </el-table>
+
+    <p class="hint" style="margin-top: 8px">
+      IP / 版本 / 显存占用 / 网络速率 / rpc 启停 / 远程换卡 / 完整诊断都在「详情」里。
+      参与推理开关停用的节点，主控下次启动推理时不会拨号它。
+    </p>
+
+    <!-- 导出被控端：添加一台电脑的第一步（评审 #4：入口放节点管理） -->
+    <el-card shadow="never" style="margin-top: 14px">
+      <template #header>
+        <div class="head">
+          <span>添加一台电脑（导出被控端安装包）</span>
+          <el-button size="small" @click="refresh(true)">刷新记录</el-button>
+        </div>
+      </template>
+      <p class="desc">
+        生成自带主控地址与长期引导码的被控端安装包，拷到其他电脑双击安装即自动入网（无需输 PIN）。
+        每个安装包独立引导码，可随时作废。
+      </p>
+      <el-button type="primary" @click="openExportDialog">导出被控端安装包…</el-button>
+
+      <el-dialog v-model="exportDialog" title="导出被控端安装包" width="460px">
+        <el-alert
+          type="info"
+          :closable="false"
+          show-icon
+          title="安装包会自动放行被控防火墙（仅允许本主控访问），并把引导码注入包内。"
+          style="margin-bottom: 14px"
+        />
+        <el-input v-model="exportLabel" placeholder="备注（可选），如「机房 3 号机」" maxlength="60" />
+        <template #footer>
+          <el-button @click="exportDialog = false">取消</el-button>
+          <el-button type="primary" :loading="exporting" @click="doExport">
+            选择保存位置并导出
+          </el-button>
+        </template>
+      </el-dialog>
+    </el-card>
+
+    <el-card shadow="never" style="margin-top: 14px">
+      <template #header>导出记录（引导码）</template>
+      <el-table v-if="tokens.length" :data="tokens" size="small">
+        <el-table-column prop="label" label="备注" min-width="120">
+          <template #default="{ row }">{{ row.label || "-" }}</template>
+        </el-table-column>
+        <el-table-column label="创建时间" min-width="150">
+          <template #default="{ row }">{{ fmtTime(row.created_at) }}</template>
+        </el-table-column>
+        <el-table-column label="状态" width="90">
+          <template #default="{ row }">
+            <el-tag v-if="row.expires_at === 0" type="success" size="small">长期有效</el-tag>
+            <el-tag v-else-if="row.expires_at * 1000 > Date.now()" size="small">未过期</el-tag>
+            <el-tag v-else type="info" size="small">已过期</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="已使用" width="150">
+          <template #default="{ row }">
+            {{ row.use_count }} 次{{ row.last_used_at ? ` · 最近 ${fmtTime(row.last_used_at)}` : "" }}
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="90">
+          <template #default="{ row }">
+            <el-button size="small" type="danger" plain @click="revokeToken(row)">作废</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <p v-else class="desc" style="text-align: center; padding: 10px 0">还没有导出记录</p>
+    </el-card>
 
     <el-dialog v-model="detailOpen" title="节点详情" width="640px">
       <el-descriptions v-if="detail" :column="2" size="small" border>
@@ -426,7 +637,7 @@ function gpuMemText(n: NodeView): string {
         <el-descriptions-item label="内存">{{ memText(detail) }}</el-descriptions-item>
         <el-descriptions-item label="网络">{{ netText(detail) }}</el-descriptions-item>
         <el-descriptions-item label="计算后端" :span="2">
-          <span :style="detail.compute_backend?.includes('Vulkan') ? 'color: var(--el-color-success)' : ''">
+          <span :style="detail.compute_backend?.startsWith('Vulkan: ') ? 'color: var(--el-color-success)' : 'color: var(--el-color-danger)'">
             {{ detail.compute_backend || "未知（等待 rpc 日志）" }}
           </span>
         </el-descriptions-item>
@@ -436,6 +647,15 @@ function gpuMemText(n: NodeView): string {
         </el-descriptions-item>
         <el-descriptions-item label="配对状态">
           {{ detail.paired ? "已配对" : "未配对" }}
+        </el-descriptions-item>
+        <el-descriptions-item label="登录自启" :span="2">
+          <el-switch
+            v-loading="detailAutostartLoading"
+            :model-value="detailAutostart ?? false"
+            :disabled="!detail.online || detailAutostart == null"
+            active-text="登录 Windows 后自动运行（最高权限，静默无弹窗）"
+            @change="(v: boolean) => toggleDetailAutostart(v)"
+          />
         </el-descriptions-item>
       </el-descriptions>
       <p class="hint" style="margin-top: 10px">
@@ -484,12 +704,23 @@ function gpuMemText(n: NodeView): string {
       </p>
     </el-dialog>
 
-    <el-dialog v-model="diagDialog" :title="`「${diagHostname}」诊断信息`" width="720px">
+    <el-dialog v-model="diagDialog" :title="`「${diagHostname}」诊断`" width="720px">
       <div v-loading="diagLoading" style="min-height: 80px">
-        <pre class="diag-pre">{{ diagText || "等待数据…" }}</pre>
+        <el-alert
+          v-if="diagSummaryText"
+          :type="diagSummaryText.includes('✅') ? 'success' : 'error'"
+          :closable="false"
+          :title="diagSummaryText.includes('✅') ? 'GPU 正常参与计算' : '当前回退 CPU 计算'"
+          style="margin-bottom: 10px"
+        />
+        <pre v-if="diagSummaryText" class="diag-pre" style="white-space: pre-wrap">{{ diagSummaryText }}</pre>
+        <details style="margin-top: 10px">
+          <summary class="hint" style="cursor: pointer">展开原始诊断数据（供现场人员核查）</summary>
+          <pre class="diag-pre" style="margin-top: 8px">{{ diagText || "等待数据…" }}</pre>
+        </details>
       </div>
       <template #footer>
-        <el-button @click="copyDiag">复制全部</el-button>
+        <el-button @click="copyDiag">复制全部（含摘要）</el-button>
         <el-button type="primary" @click="diagDialog = false">关闭</el-button>
       </template>
     </el-dialog>
@@ -505,20 +736,27 @@ function gpuMemText(n: NodeView): string {
     </el-dialog>
     <el-dialog
       v-model="updateDialog"
-      :title="`正在推送更新到「${updateNode?.hostname}」`"
+      :title="`更新「${updateNode?.hostname}」`"
       width="440px"
       :close-on-click-modal="false"
     >
-      <el-progress
-        :percentage="updateProgress.total ? Math.round((updateProgress.sent / updateProgress.total) * 100) : 0"
-        :stroke-width="14"
-        striped
-        striped-flow
-      />
-      <p class="hint" style="margin-top: 10px">
-        块 {{ updateProgress.sent }} / {{ updateProgress.total }} ——
-        推送完成后被控端会弹出管理员确认框（UAC），确认后自动安装并重启。
-      </p>
+      <template v-if="updatePhase === 'pushing'">
+        <el-progress
+          :percentage="updateProgress.total ? Math.round((updateProgress.sent / updateProgress.total) * 100) : 0"
+          :stroke-width="14"
+          striped
+          striped-flow
+        />
+        <p class="hint" style="margin-top: 10px">
+          块 {{ updateProgress.sent }} / {{ updateProgress.total }} —— 全程静默，被控端无需任何操作
+        </p>
+      </template>
+      <template v-else>
+        <el-progress :percentage="100" :stroke-width="14" striped striped-flow status="warning" />
+        <p class="hint" style="margin-top: 10px">
+          推送完成，正在等待被控端完成安装并重新上线（自动覆盖安装，配对信息保留）…
+        </p>
+      </template>
     </el-dialog>
   </div>
 </template>
