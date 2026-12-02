@@ -89,6 +89,7 @@ export interface MasterInfo {
 export interface GpuDeviceOption {
   index: number;
   name: string;
+  backend: string;
 }
 
 export interface AgentStatusView {

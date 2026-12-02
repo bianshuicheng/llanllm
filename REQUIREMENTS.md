@@ -229,3 +229,16 @@
 1. MCP：主控设置页管理 MCP server 配置（JSON 文本 + 预设模板），传给 llama-server `--mcp-servers-config`；安全提示（仅可信 MCP）✅
 2. 计算模式：主控与被控均新增「计算模式」下拉（自动/CPU/Vulkan 设备），主控用 `--device none` 或 `GGML_VK_VISIBLE_DEVICES`，被控同理 ✅
 3. 秒级评测：被控启动时采集**硬件能力评分**（专用显存/共享内存/CPU 核数/后端可用性）用于自动选优；真正 tok/s 跑分在对话页模型加载后用短请求测 TTFT/生成速度（几秒）✅
+
+
+### 追加 #19（2026-12-02，NVIDIA 卡自动走 CUDA）
+
+> 原文：请启动自动适配，不要都用 Vulkan，我的英伟达支持 CUDA，请自动识别使用。
+
+**采纳情况（v0.1.14）：**
+1. 运行时内置 CUDA 13.5 官方预编译后端 `ggml-cuda.dll`（160MB，静态链接 CUDA runtime）——
+   与 Vulkan DLL 共存（ggml.dll 动态加载器 + `ggml_backend_score()`，无 N 卡时 CUDA score=0 自动跳过）✅
+2. 自动适配：主控与被控检测到 NVIDIA GPU 时设 `GGML_DISABLE_VULKAN=1` 让 CUDA 独占；
+   主控 `--list-devices` 同时解析 CUDA/Vulkan/SYCL/CPU 设备并在 auto 模式优先选 `CUDA0` ✅
+3. CPU 模式环境变量修正为 `GGML_DISABLE_VULKAN`（此前误写 GGML_VK_DISABLE）✅
+4. 体积预算因 CUDA 后端上调至 280MB/260MB（用户明确要求 CUDA 支持）✅

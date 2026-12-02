@@ -160,15 +160,27 @@ impl RpcRunner {
         cmd.arg("-H").arg("0.0.0.0").arg("-p").arg(port.to_string()).arg("-c");
         let cmode = crate::common::compute_mode::ComputeMode::from_i64(mode);
         if cmode == crate::common::compute_mode::ComputeMode::Cpu {
-            // 仅加载 CPU 后端：显式屏蔽 Vulkan（核显/独显都不参与）
-            cmd.env("GGML_VK_DISABLE", "1");
+            // 仅加载 CPU 后端：屏蔽 Vulkan；CUDA DLL 在无 N 卡时 score=0 自动跳过
+            cmd.env("GGML_DISABLE_VULKAN", "1");
             self.last_gpu_device.store(-1, Ordering::Relaxed);
-        } else if gpu_device >= 0 {
-            // 锁定 Vulkan 设备（用户手动选择或自动选优结果）
-            cmd.env("GGML_VK_VISIBLE_DEVICES", gpu_device.to_string());
-            self.last_gpu_device.store(gpu_device, Ordering::Relaxed);
         } else {
-            self.last_gpu_device.store(-1, Ordering::Relaxed);
+            // NVIDIA 机器优先 CUDA：屏蔽 Vulkan 后端，让 CUDA 独占。
+            // CUDA DLL 静态链接 runtime，score>0 时自动注册；无 N 卡时 score=0 自动跳过。
+            let has_nvidia = crate::common::sysinfo::gpu_info()
+                .name
+                .as_deref()
+                .map(|n| n.to_lowercase().contains("nvidia"))
+                .unwrap_or(false);
+            if has_nvidia {
+                cmd.env("GGML_DISABLE_VULKAN", "1");
+                self.push_log("[后端] 检测到 NVIDIA GPU，优先 CUDA 后端（已禁用 Vulkan）".into());
+                self.last_gpu_device.store(-1, Ordering::Relaxed);
+            } else if gpu_device >= 0 {
+                cmd.env("GGML_VK_VISIBLE_DEVICES", gpu_device.to_string());
+                self.last_gpu_device.store(gpu_device, Ordering::Relaxed);
+            } else {
+                self.last_gpu_device.store(-1, Ordering::Relaxed);
+            }
         }
         cmd.env("LLAMA_CACHE", paths::cache_dir());
         cmd.current_dir(exe.parent().unwrap_or(std::path::Path::new(".")));

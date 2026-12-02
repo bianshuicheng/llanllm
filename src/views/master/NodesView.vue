@@ -356,7 +356,7 @@ async function setDetailGpu(index: number) {
     await api.nodeRequest(detail.value.id, "gpu.set", { index });
     ElMessage.success(
       index >= 0
-        ? `已切换到 Vulkan#${index}，rpc-server 正在重启`
+        ? `已切换设备 #${index}，rpc-server 正在重启`
         : "已切换为自动选择，rpc-server 正在重启",
     );
   } catch (e) {
@@ -676,7 +676,7 @@ function gpuMemText(n: NodeView): string {
           <el-option
             v-for="d in detailGpu?.devices || []"
             :key="d.index"
-            :label="`Vulkan#${d.index} · ${d.name}`"
+            :label="`${d.backend || "Vulkan"}#${d.index} · ${d.name}`"
             :value="d.index"
           />
         </el-select>

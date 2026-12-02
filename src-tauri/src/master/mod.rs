@@ -411,10 +411,10 @@ pub fn open_dir(path: String) -> Result<(), String> {
 /// llama-server --list-devices 解析（Vulkan 设备列表，含索引）。
 /// 输出行形如 "  Vulkan0: NVIDIA GeForce RTX ... (vram: ...)"；
 /// 带结果缓存（60s TTL），避免设置页轮询时反复枚举。
-fn llama_devices() -> Vec<(usize, String)> {
+fn llama_devices() -> Vec<(usize, String, String)> {
     use std::sync::Mutex as StdMutex;
     use std::time::Instant;
-    static CACHE: StdMutex<Option<(Instant, Vec<(usize, String)>)>> = StdMutex::new(None);
+    static CACHE: StdMutex<Option<(Instant, Vec<(usize, String, String)>)>> = StdMutex::new(None);
     if let Ok(guard) = CACHE.lock() {
         if let Some((t, v)) = guard.as_ref() {
             if t.elapsed().as_secs() < 60 {
@@ -422,7 +422,7 @@ fn llama_devices() -> Vec<(usize, String)> {
             }
         }
     }
-    let mut devs: Vec<(usize, String)> = Vec::new();
+    let mut devs: Vec<(usize, String, String)> = Vec::new(); // (index, name, backend)
     if let Some(dir) = paths::runtime_dir() {
         let exe = dir.join("llama-server.exe");
         if exe.exists() {
@@ -439,9 +439,18 @@ fn llama_devices() -> Vec<(usize, String)> {
                     let mut fallback_idx = 0usize;
                     for line in String::from_utf8_lossy(&out.stdout).lines() {
                         let l = line.to_lowercase();
-                        if !l.contains("vulkan") {
+                        // 多后端：CUDA / Vulkan / SYCL / CPU 都识别
+                        let backend = if l.contains("cuda") {
+                            "CUDA"
+                        } else if l.contains("vulkan") {
+                            "Vulkan"
+                        } else if l.contains("sycl") {
+                            "SYCL"
+                        } else if l.contains("cpu") {
+                            "CPU"
+                        } else {
                             continue;
-                        }
+                        };
                         // 优先取引号内名称（llama.cpp 某些版本带引号）
                         let name = if let Some(a) = line.find('"') {
                             line[a + 1..].split('"').next().unwrap_or("").trim().to_string()
@@ -455,9 +464,9 @@ fn llama_devices() -> Vec<(usize, String)> {
                         } else {
                             continue;
                         };
-                        // 索引：VulkanN → N；否则按出现顺序
+                        // 索引：<Backend>N → N；否则按出现顺序
                         let idx = l
-                            .split("vulkan")
+                            .split(backend.to_lowercase().as_str())
                             .nth(1)
                             .and_then(|r| {
                                 r.chars()
@@ -467,8 +476,8 @@ fn llama_devices() -> Vec<(usize, String)> {
                                     .ok()
                             })
                             .unwrap_or(fallback_idx);
-                        if !name.is_empty() && !devs.iter().any(|(i, _)| *i == idx) {
-                            devs.push((idx, name));
+                        if !name.is_empty() && !devs.iter().any(|(i, _, _)| *i == idx) {
+                            devs.push((idx, name, backend.to_string()));
                             fallback_idx = devs.len();
                         }
                     }
@@ -513,7 +522,7 @@ pub fn master_gpu_devices(state: State<'_, Arc<AppState>>) -> serde_json::Value 
     serde_json::json!({
         "devices": llama_devices()
             .into_iter()
-            .map(|(i, n)| serde_json::json!({"index": i, "name": n}))
+            .map(|(i, n, b)| serde_json::json!({"index": i, "name": n, "backend": b}))
             .collect::<Vec<_>>(),
         "current": master_gpu_device(state.inner()),
     })
@@ -621,25 +630,27 @@ pub async fn llama_start(
     let targets: Vec<String> = collected.iter().map(|(_, t)| t.clone()).collect();
     let start_nodes: Vec<String> = collected.iter().map(|(id, _)| id.clone()).collect();
 
-    // 本机 GPU：手动选择优先；自动模式按「专用显存最大」选优（避免默认撞上核显）
+    // 本机 GPU：手动选择优先；自动模式按「后端优先 + 专用显存」选优
+    // NVIDIA 卡优先走 CUDA（官方预编译 ggml-cuda.dll，比 Vulkan 快）
     let gpu_dev_raw = master_gpu_device(state.inner());
-    let gpu_device = if gpu_dev_raw >= 0 {
-        gpu_dev_raw
+    let devs = llama_devices();
+    let auto_dev = devs.iter().find(|(_, _, b)| b == "CUDA").cloned()
+        .or_else(|| devs.iter().find(|(_, _, b)| b == "Vulkan").cloned());
+    let (gpu_device, device_name) = if gpu_dev_raw >= 0 {
+        // 手动选择：在设备列表里按索引找对应后端
+        let picked = devs.iter().find(|(i, _, _)| *i == gpu_dev_raw as usize).cloned();
+        let dn = picked.as_ref().map(|(i, _, b)| format!("{b}{i}"));
+        (gpu_dev_raw, dn)
+    } else if let Some((idx, name, backend)) = auto_dev {
+        let dn = format!("{backend}{idx}");
+        app.emit(
+            "llama-log",
+            format!("[自动] 选定 {backend} 设备 {idx}（{name}）{}",
+                if backend == "CUDA" { "——NVIDIA 卡首选 CUDA 后端" } else { "" }),
+        ).ok();
+        (idx as i64, Some(dn))
     } else {
-        let devs = llama_devices();
-        if devs.is_empty() {
-            -1
-        } else {
-            let picked = crate::common::sysinfo::pick_auto_device(&devs);
-            if picked != 0 {
-                app.emit(
-                    "llama-log",
-                    format!("[自动] 多显卡检测：本机计算 GPU 选定 Vulkan#{picked}（专用显存优先）"),
-                )
-                .ok();
-            }
-            picked as i64
-        }
+        (-1, None)
     };
 
     // 计算模式：参数优先 → DB 设置 → 自动
@@ -668,6 +679,7 @@ pub async fn llama_start(
         gpu_device,
         mode,
         mcp_path,
+        device_name,
     )?;
     Ok(state.llama_status())
 }

@@ -43,6 +43,8 @@ pub fn start_llama(
     compute_mode: i64,
     // MCP server 配置文件路径（Cursor 兼容 JSON；空=不启用）
     mcp_config_path: Option<String>,
+    // 显式设备名（CUDA0 / Vulkan0 等；空=按 gpu_device 自动）
+    device_name: Option<String>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     // 新一轮启动：清空上次的退出诊断
@@ -81,13 +83,31 @@ pub fn start_llama(
     cmd.arg("-ngl").arg(effective_ngl.to_string());
     if mode == crate::common::compute_mode::ComputeMode::Cpu {
         cmd.arg("--device").arg("none");
+        // 变量名来自 ggml-backend-reg.cpp：GGML_DISABLE_VULKAN（不是 GGML_VK_DISABLE）
+        cmd.env("GGML_DISABLE_VULKAN", "1");
+    } else {
+        // GPU/auto 模式：若本机有 NVIDIA 卡，屏蔽 Vulkan 让 CUDA 独占
+        let has_nvidia = crate::common::sysinfo::gpu_info()
+            .name
+            .as_deref()
+            .map(|n| n.to_lowercase().contains("nvidia"))
+            .unwrap_or(false);
+        if has_nvidia {
+            cmd.env("GGML_DISABLE_VULKAN", "1");
+            push_log(&state, &app, "[后端] 检测到 NVIDIA GPU，优先 CUDA 后端".into());
+        }
     }
     cmd.arg("--ctx-size").arg(ctx_size.to_string());
     cmd.arg("--host").arg("0.0.0.0");
     cmd.arg("--port").arg(port.to_string());
-    if gpu_device >= 0 && mode != crate::common::compute_mode::ComputeMode::Cpu {
-        // 锁定本机 Vulkan 设备（用户手动选择或自动选优结果）
-        cmd.env("GGML_VK_VISIBLE_DEVICES", gpu_device.to_string());
+    if mode != crate::common::compute_mode::ComputeMode::Cpu {
+        if let Some(dev) = &device_name {
+            // 显式设备名（CUDA0 / Vulkan0）：NVIDIA 卡首选 CUDA 后端
+            cmd.arg("--device").arg(dev);
+            push_log(&state, &app, format!("[后端] 使用计算设备 {dev}"));
+        } else if gpu_device >= 0 {
+            cmd.env("GGML_VK_VISIBLE_DEVICES", gpu_device.to_string());
+        }
     }
     // MCP：llama.cpp b12318 支持 --mcp-servers-config（Cursor 兼容 JSON，stdio）
     if let Some(p) = &mcp_config_path {
