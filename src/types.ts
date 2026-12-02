@@ -62,6 +62,7 @@ export interface LlamaStatus {
   progress: LlamaProgress | null;
   chat_ready: boolean;
   model_size: number | null;
+  last_exit_reason: string | null;
 }
 
 export interface SelfMetrics {

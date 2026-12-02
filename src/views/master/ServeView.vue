@@ -101,6 +101,21 @@ async function start() {
     ElMessage.warning("请先选择模型（需状态为「可用」）");
     return;
   }
+  // 启动前风险提示：高 ngl + 多节点 + 大模型，核显机器容易 OOM
+  const activeNodes = onlinePairedNodes.value.filter((n) => n.enabled);
+  const hasIgpu = activeNodes.some((n) => n.gpu_kind === "integrated");
+  if (hasIgpu && ngl.value >= 60 && activeNodes.length >= 2) {
+    try {
+      await ElMessageBox.confirm(
+        `检测到 ${activeNodes.length} 台参与节点中有核显机器，而当前 GPU 层数为 ${ngl.value}。\
+         核显（共享内存）容易在加载时显存不足而退出。\n\n建议先将层数降到 20~30，或在「节点管理」停用核显节点。是否仍按当前设置启动？`,
+        "显存风险提示",
+        { type: "warning", confirmButtonText: "仍要启动", cancelButtonText: "返回调整" },
+      );
+    } catch {
+      return;
+    }
+  }
   try {
     status.value = await api.llamaStart(selectedModel.value, ctxSize.value, ngl.value, port.value);
     nodeProgress.value = [];
@@ -262,6 +277,27 @@ const phaseText = computed(() => {
 });
 
 let pollTimer: number | undefined;
+let lastExitReasonShown: string | null = null;
+
+// OOM 后弹窗：一键「以一半层数重试」或打开节点管理停用核显节点
+async function offerOomRetry(reason: string) {
+  try {
+    await ElMessageBox.confirm(
+      `${reason}\n\n是否现在以一半 GPU 层数（${Math.max(0, Math.floor(ngl.value / 2))}）重新启动？也可先到「节点管理」停用核显节点再启动。`,
+      "显存不足 · 快速恢复",
+      {
+        type: "warning",
+        confirmButtonText: `用 ${Math.max(0, Math.floor(ngl.value / 2))} 层重试`,
+        cancelButtonText: "稍后手动处理",
+        distinguishCancelAndClose: true,
+      },
+    );
+    ngl.value = Math.max(0, Math.floor(ngl.value / 2));
+    await start();
+  } catch {
+    /* 用户选择稍后处理 */
+  }
+}
 
 onMounted(async () => {
   loadChat();
@@ -271,6 +307,13 @@ onMounted(async () => {
       status.value = await api.llamaStatus();
       // KeepAlive 下从模型页导入新模型后，返回本页模型下拉要能立刻看到（评审 #4）
       models.value = await api.listModels();
+      // 显存不足退出 → 中文诊断 + 一键半层数重试（只弹一次，避免轮询重复）
+      const reason = status.value?.last_exit_reason;
+      if (reason && reason !== lastExitReasonShown && !status.value?.running) {
+        lastExitReasonShown = reason;
+        offerOomRetry(reason);
+      }
+      if (!reason) lastExitReasonShown = null;
     } catch {
       /* ignore */
     }

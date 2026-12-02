@@ -202,3 +202,15 @@
 
 1. **系统托盘**（主控 + 被控）：点叉号 = 隐藏到托盘**后台继续运行**（主控隐藏后 llama-server 仍服务局域网、被控心跳/rpc 不断）；托盘左键恢复窗口，菜单「退出」真退出（Job Object 整树终止子进程）。tauri `tray-icon` feature + `on_window_event(CloseRequested) prevent_close` ✅
 2. **自启报错根因**：schtasks 的动作参数**漏了斜杠**（传的 `"Create"`，语法要求 `/Create`）→ 报「无效参数/选项 - 'Create'」；`/Query` `/Delete` 同样修复。顺带删除 `/DELAY` 参数（老系统兼容性差，rpc 重连退避已覆盖）✅
+
+
+### 追加 #17（2026-12-02，装完整显卡驱动后启动崩溃）
+
+> 原文：给电脑装上完整版显卡驱动之后运行不起来了。日志：endpoint 10.16.20.112:50052 device 0 size 1023.23 MiB failed、ErrorOutOfDeviceMemory、exit code 0xc0000409。
+
+**分析：** 装驱动后节点 Vulkan 设备被识别（好事），但 ngl=99 + 4.97GB 模型 + KV 缓存 + 计算缓冲超出核显共享显存额度 → OOM。主控本机 GPU=Vulkan#0 也是小显存设备。这是配置问题不是程序 bug。
+
+**采纳情况（v0.1.12）：**
+1. **退出 OOM 中文诊断**：监视循环扫描日志尾（ErrorOutOfDeviceMemory/failed to allocate 等）→ llama_exit_reason 写中文原因与四条恢复建议，llama_status.last_exit_reason 透传 ✅
+2. **一键恢复**：OOM 后弹窗「用一半层数重试」（自动把 ngl 减半并重启），只弹一次不随轮询重复 ✅
+3. **启动前风险确认**：参与节点有核显 + ngl≥60 + 多节点时弹确认，建议降层或停用核显节点 ✅

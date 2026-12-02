@@ -125,6 +125,8 @@ pub struct LlamaStatusView {
     /// /health 探测通过 → 内置聊天窗可对话
     pub chat_ready: bool,
     pub model_size: Option<u64>,
+    /// 上次退出的中文原因诊断（OOM 等）
+    pub last_exit_reason: Option<String>,
 }
 
 pub struct AppState {
@@ -140,6 +142,8 @@ pub struct AppState {
     pub llama_logs: Mutex<Vec<String>>,
     /// /health 探测通过（模型加载完成、可对话）
     pub llama_ready: std::sync::atomic::AtomicBool,
+    /// 上次 llama-server 退出的中文原因诊断（OOM 等；None=正常/未知）
+    pub llama_exit_reason: Mutex<Option<String>>,
     pub models_dir_override: Mutex<Option<PathBuf>>,
     pub hf: Arc<crate::master::hf::HfState>,
 }
@@ -165,6 +169,7 @@ impl AppState {
             llama: Mutex::new(None),
             llama_logs: Mutex::new(Vec::new()),
             llama_ready: std::sync::atomic::AtomicBool::new(false),
+            llama_exit_reason: Mutex::new(None),
             models_dir_override: Mutex::new(models_dir.map(PathBuf::from)),
             hf: Arc::new(crate::master::hf::HfState::new()),
         }
@@ -257,6 +262,7 @@ impl AppState {
                     progress,
                     chat_ready: ready,
                     model_size: Some(p.model_size),
+                    last_exit_reason: self.llama_exit_reason.lock().unwrap().clone(),
                     base_url: format!("http://127.0.0.1:{}", p.port),
                 }
             }
@@ -273,6 +279,7 @@ impl AppState {
                 progress: None,
                 chat_ready: false,
                 model_size: None,
+                last_exit_reason: self.llama_exit_reason.lock().unwrap().clone(),
                 base_url: format!(
                     "http://127.0.0.1:{}",
                     crate::common::protocol::LLAMA_PORT_DEFAULT

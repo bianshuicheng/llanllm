@@ -40,6 +40,10 @@ pub fn start_llama(
     start_nodes: Vec<String>,
     gpu_device: i64,
 ) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    // 新一轮启动：清空上次的退出诊断
+    *state.llama_exit_reason.lock().unwrap() = None;
+    state.llama_ready.store(false, Ordering::Relaxed);
     let mut guard = state.llama.lock().unwrap();
     if guard.is_some() {
         return Err("推理服务已在运行，请先停止".into());
@@ -149,7 +153,38 @@ pub fn start_llama(
                 match guard.as_mut() {
                     Some(p) => match p.child.try_wait() {
                         Ok(Some(status)) => {
-                            let info = format!("[退出] llama-server 已退出（{status}）");
+                            let mut info = format!("[退出] llama-server 已退出（{status}）");
+                            // 退出原因诊断：显存不足（装驱动后核显/小显存节点
+                            // 参与时的常见失败——层 + KV + 计算缓冲超出设备额度）
+                            let logs = state2.llama_logs.lock().unwrap();
+                            let tail = logs
+                                .iter()
+                                .rev()
+                                .take(300)
+                                .map(|s| s.as_str())
+                                .collect::<Vec<&str>>()
+                                .join("\n");
+                            drop(logs);
+                            let oom = tail.contains("ErrorOutOfDeviceMemory")
+                                || tail.contains("failed to allocate")
+                                || tail.contains("allocation failed")
+                                || tail.contains("allocateMemory");
+                            let reason = if oom {
+                                Some(
+                                    "显存不足（OOM）：参与节点中的核显/小显存设备装不下分到的层与计算缓冲。\
+                                     建议：① 把 GPU 层数从 99 降到 20~30 重试；\
+                                     ② 在「节点管理」停用刚装驱动的核显节点；\
+                                     ③ 减小上下文大小；\
+                                     ④ 主控设置页确认「本机计算 GPU」选的是独显。"
+                                        .to_string(),
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(r) = &reason {
+                                info = format!("{info} —— {r}");
+                            }
+                            *state2.llama_exit_reason.lock().unwrap() = reason;
                             guard.take();
                             Some(info)
                         }
@@ -182,6 +217,7 @@ pub fn start_llama(
 pub fn stop_llama(state: &Arc<AppState>) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     state.llama_ready.store(false, Ordering::Relaxed);
+    *state.llama_exit_reason.lock().unwrap() = None; // 主动停止不是错误
     let mut guard = state.llama.lock().unwrap();
     if let Some(p) = guard.as_mut() {
         p.child.start_kill().map_err(|e| format!("停止失败: {e}"))?;
