@@ -156,7 +156,7 @@ async fn try_pair(
         let st = Arc::clone(state);
         tauri::async_runtime::spawn(async move {
             let port = st.rpc_port_setting();
-            match st.rpc.ensure_running(port, st.gpu_device()) {
+            match st.rpc.ensure_running(port, st.gpu_device(), st.compute_mode()) {
                 Ok(true) => st.push_ui_log(format!("rpc-server 已启动（端口 {port}）")),
                 Ok(false) => {}
                 Err(e) => st.push_ui_log(format!("rpc-server 启动失败：{e}")),
@@ -344,7 +344,7 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u16)
                 .unwrap_or_else(|| state.rpc_port_setting());
-            match state.rpc.ensure_running(port, state.gpu_device()) {
+            match state.rpc.ensure_running(port, state.gpu_device(), state.compute_mode()) {
                 Ok(true) => CtlResponse::ok(id, serde_json::json!({"started": true, "port": port})),
                 Ok(false) => CtlResponse::ok(id, serde_json::json!({"started": false, "port": port})),
                 Err(e) => CtlResponse::err(id, 500, e),
@@ -423,6 +423,35 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
                 Err(e) => CtlResponse::err(id, 500, e),
             }
         }
+        // —— 计算模式（主控远程控制） ——
+        "compute.mode.get" => CtlResponse::ok(
+            id,
+            serde_json::json!({
+                "mode": state.compute_mode(),
+                "capability": crate::common::compute_mode::capability_score(),
+            }),
+        ),
+        "compute.mode.set" => {
+            let Some(mode) = req.params.get("mode").and_then(|v| v.as_i64()) else {
+                return CtlResponse::err(id, 400, "缺少 mode");
+            };
+            state.set_compute_mode(mode);
+            let port = state.rpc_port_setting();
+            let _ = state.rpc.stop();
+            let st = Arc::clone(state);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                match st.rpc.ensure_running(port, st.gpu_device(), st.compute_mode()) {
+                    Ok(_) => st.push_ui_log(format!(
+                        "计算模式已切换为 {}，rpc-server 已重启",
+                        crate::common::compute_mode::ComputeMode::from_i64(st.compute_mode()).label()
+                    )),
+                    Err(e) => st.push_ui_log(format!("切换计算模式重启失败：{e}")),
+                }
+                st.emit_state();
+            });
+            CtlResponse::ok(id, serde_json::json!({ "mode": mode }))
+        }
         // —— 计算 GPU 选择（主控可远程控制） ——
         "gpu.list" => {
             let devs: Vec<serde_json::Value> = state
@@ -449,7 +478,7 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
             let st = Arc::clone(state);
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                match st.rpc.ensure_running(port, idx) {
+                match st.rpc.ensure_running(port, idx, st.compute_mode()) {
                     Ok(_) => st.push_ui_log(format!(
                         "计算 GPU 已切换（{}），rpc-server 已重启",
                         if idx >= 0 {

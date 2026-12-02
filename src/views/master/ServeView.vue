@@ -276,6 +276,43 @@ const phaseText = computed(() => {
     : "输出中…";
 });
 
+// 秒级评测（模型已加载后的短请求，几秒出结果）
+const benchResult = ref<{
+  first_token_ms: number | null;
+  total_ms: number;
+  tokens_approx: number;
+  tokens_per_sec: number;
+  note: string;
+} | null>(null);
+const benching = ref(false);
+
+async function quickBench() {
+  benching.value = true;
+  benchResult.value = null;
+  try {
+    benchResult.value = await api.quickBench();
+    ElMessage.success(`评测完成：首字 ${benchResult.value.first_token_ms ?? "-"} ms`);
+  } catch (e) {
+    ElMessage.error(String(e));
+  } finally {
+    benching.value = false;
+  }
+}
+
+async function onComputeModeChange(v: number) {
+  try {
+    ElMessage.success(await api.setComputeMode(v));
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+const COMPUTE_MODES = [
+  { label: "自动（按硬件能力推荐）", value: 0 },
+  { label: "CPU 计算（不用显卡）", value: 1 },
+  { label: "GPU 计算（Vulkan）", value: 2 },
+];
+
 let pollTimer: number | undefined;
 let lastExitReasonShown: string | null = null;
 
@@ -380,6 +417,22 @@ onUnmounted(() => {
               <el-slider v-model="ngl" :min="0" :max="999" show-input style="width: 100%" />
               <span class="hint">-ngl 99 表示尽量全部放 GPU；分布式模式下各节点按显存自动分配</span>
             </el-form-item>
+            <el-form-item label="计算模式">
+              <el-select
+                :model-value="status?.compute_mode ?? 0"
+                style="width: 100%"
+                :disabled="!!status?.running"
+                @change="(v: number) => onComputeModeChange(v)"
+              >
+                <el-option
+                  v-for="m in COMPUTE_MODES"
+                  :key="m.value"
+                  :label="m.label"
+                  :value="m.value"
+                />
+              </el-select>
+              <span class="hint">CPU 模式用 --device none + -ngl 0；GPU 模式走 Vulkan；下次启动生效</span>
+            </el-form-item>
             <el-form-item label="服务端口">
               <el-input-number v-model="port" :min="1024" :max="65535" />
             </el-form-item>
@@ -411,8 +464,24 @@ onUnmounted(() => {
             <el-button type="danger" :disabled="!status?.running" @click="stop">
               停止服务
             </el-button>
+            <el-button
+              :disabled="!chatReady || benching"
+              :loading="benching"
+              @click="quickBench"
+            >
+              快速评测（几秒）
+            </el-button>
             <el-button :disabled="!chatReady" @click="clearChat">清空对话</el-button>
           </div>
+
+          <el-alert
+            v-if="benchResult"
+            type="success"
+            :closable="false"
+            style="margin-top: 12px"
+            :title="`评测结果：首字 ${benchResult.first_token_ms ?? '-'} ms · 生成速度 ${benchResult.tokens_per_sec} tok/s（近似）· 总耗时 ${(benchResult.total_ms / 1000).toFixed(1)}s`"
+            :description="benchResult.note"
+          />
 
           <el-descriptions
             v-if="status"

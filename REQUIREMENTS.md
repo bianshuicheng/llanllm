@@ -214,3 +214,18 @@
 1. **退出 OOM 中文诊断**：监视循环扫描日志尾（ErrorOutOfDeviceMemory/failed to allocate 等）→ llama_exit_reason 写中文原因与四条恢复建议，llama_status.last_exit_reason 透传 ✅
 2. **一键恢复**：OOM 后弹窗「用一半层数重试」（自动把 ngl 减半并重启），只弹一次不随轮询重复 ✅
 3. **启动前风险确认**：参与节点有核显 + ngl≥60 + 多节点时弹确认，建议降层或停用核显节点 ✅
+
+### 追加 #18（2026-12-02，AI MCP 功能 + 计算模式手动选择 + 秒级跑分）
+
+> 原文：添加 AI 的 MCP 功能用于调试优化；主控端手动选择 CPU 计算还是显卡计算；如果可以加自动跑分功能，启动被控端时自动评测 CPU/核显/独显哪个合适；不要跑十几分钟，几秒就可以。
+
+**调研结论（llama.cpp b12318）：**
+- MCP：`--mcp-servers-config PATH`（Cursor 兼容 JSON，stdio transport），仅可信环境启用
+- CPU/GPU 模式：`-dev/--device <dev1,dev2>`，`none` = 纯 CPU；`--list-devices` 枚举
+- 真跑分：模型必须加载（几十秒~几分钟），**无法在被控端启动时秒级完成**——
+  被控 rpc-server 不加载模型，只有硬件能力探测（显存/后端/设备数）可秒级给出
+
+**采纳情况（v0.1.13）：**
+1. MCP：主控设置页管理 MCP server 配置（JSON 文本 + 预设模板），传给 llama-server `--mcp-servers-config`；安全提示（仅可信 MCP）✅
+2. 计算模式：主控与被控均新增「计算模式」下拉（自动/CPU/Vulkan 设备），主控用 `--device none` 或 `GGML_VK_VISIBLE_DEVICES`，被控同理 ✅
+3. 秒级评测：被控启动时采集**硬件能力评分**（专用显存/共享内存/CPU 核数/后端可用性）用于自动选优；真正 tok/s 跑分在对话页模型加载后用短请求测 TTFT/生成速度（几秒）✅

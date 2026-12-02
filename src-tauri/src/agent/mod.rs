@@ -95,6 +95,7 @@ pub fn run() {
             set_agent_rpc_port,
             agent_autostart_set,
             set_agent_gpu_device,
+            set_agent_compute_mode,
         ])
         .run(tauri::generate_context!())
         .ok(); // 托盘「退出」触发 app.exit()，此处正常返回（子进程由 Job Object 整树终止）
@@ -120,6 +121,15 @@ pub fn agent_status(state: State<'_, Arc<AgentState>>) -> serde_json::Value {
         obj.insert(
             "gpu_device".into(),
             serde_json::json!(state.gpu_device()),
+        );
+        obj.insert(
+            "compute_mode".into(),
+            serde_json::json!(state.compute_mode()),
+        );
+        obj.insert(
+            "capability".into(),
+            serde_json::to_value(crate::common::compute_mode::capability_score())
+                .unwrap_or_default(),
         );
         obj.insert(
             "gpu_devices".into(),
@@ -189,12 +199,26 @@ pub fn set_agent_gpu_device(
     ))
 }
 
+/// 被控端本机设置：计算模式（0 自动 / 1 CPU / 2 GPU）
+#[tauri::command]
+pub fn set_agent_compute_mode(
+    state: State<'_, Arc<AgentState>>,
+    mode: i64,
+) -> Result<String, String> {
+    state.set_compute_mode(mode);
+    state.start_rpc_with_autopick();
+    Ok(format!(
+        "计算模式已设为 {}，rpc-server 已重启",
+        crate::common::compute_mode::ComputeMode::from_i64(mode).label()
+    ))
+}
+
 #[tauri::command]
 pub fn rpc_restart(state: State<'_, Arc<AgentState>>) -> Result<String, String> {
     let port = state.rpc_port_setting();
     state.rpc.stop().ok();
     std::thread::sleep(std::time::Duration::from_millis(500));
-    match state.rpc.ensure_running(port, state.gpu_device()) {
+    match state.rpc.ensure_running(port, state.gpu_device(), state.compute_mode()) {
         Ok(true) => {
             state.push_ui_log(format!("rpc-server 已重启（端口 {port}）"));
             Ok(format!("rpc-server 已重启（端口 {port}）"))

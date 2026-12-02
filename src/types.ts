@@ -63,6 +63,7 @@ export interface LlamaStatus {
   chat_ready: boolean;
   model_size: number | null;
   last_exit_reason: string | null;
+  compute_mode: number;
 }
 
 export interface SelfMetrics {
@@ -123,6 +124,15 @@ export interface AgentStatusView {
   gpu_device: number;
   gpu_devices: GpuDeviceOption[];
   is_admin: boolean;
+  compute_mode: number;
+  capability: {
+    vram_dedicated_mb: number;
+    vram_shared_mb: number;
+    cpu_cores: number;
+    vulkan_icds: number;
+    recommend: number;
+    reason: string;
+  };
 }
 
 export interface BootstrapToken {

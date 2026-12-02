@@ -137,6 +137,10 @@ pub fn run() {
             push_agent_update,
             set_master_gpu_device,
             master_gpu_devices,
+            set_compute_mode,
+            get_mcp_config,
+            set_mcp_config,
+            quick_bench,
             hf_list_files,
             hf_download,
             hf_cancel,
@@ -587,6 +591,8 @@ pub async fn llama_start(
     ctx_size: u32,
     ngl: i32,
     port: u16,
+    /// 计算模式：0 自动 / 1 CPU / 2 GPU
+    compute_mode: Option<i64>,
 ) -> Result<state::LlamaStatusView, String> {
     // 运行时自检先行：干净机器缺 VC++ 运行库时给出明确中文原因，而不是黑盒失败
     let check = crate::common::sysinfo::runtime_selfcheck();
@@ -636,6 +642,19 @@ pub async fn llama_start(
         }
     };
 
+    // 计算模式：参数优先 → DB 设置 → 自动
+    let mode = compute_mode
+        .or_else(|| {
+            state
+                .db
+                .get_setting("compute_mode")
+                .and_then(|s| s.parse::<i64>().ok())
+        })
+        .unwrap_or(0);
+
+    // MCP server 配置（Cursor 兼容 JSON 文件；设置页管理路径）
+    let mcp_path = state.db.get_setting("mcp_config_path").filter(|s| !s.is_empty());
+
     llama::start_llama(
         app,
         state.inner().clone(),
@@ -647,8 +666,162 @@ pub async fn llama_start(
         targets,
         start_nodes,
         gpu_device,
+        mode,
+        mcp_path,
     )?;
     Ok(state.llama_status())
+}
+
+/// 设置计算模式（主控本机，持久化）
+#[tauri::command]
+pub fn set_compute_mode(state: State<'_, Arc<AppState>>, mode: i64) -> Result<String, String> {
+    let m = crate::common::compute_mode::ComputeMode::from_i64(mode);
+    state.db.set_setting("compute_mode", &m.as_i64().to_string())?;
+    Ok(format!("本机计算模式已设为「{}」，下次启动推理时生效", m.label()))
+}
+
+/// MCP 配置管理（仅可信 MCP server！子进程继承 llama-server 权限）
+#[tauri::command]
+pub fn get_mcp_config(state: State<'_, Arc<AppState>>) -> serde_json::Value {
+    let path = state
+        .db
+        .get_setting("mcp_config_path")
+        .unwrap_or_default();
+    let (exists, json_preview) = if path.is_empty() {
+        (false, String::new())
+    } else {
+        let p = std::path::Path::new(&path);
+        let exists = p.exists();
+        let preview = if exists {
+            std::fs::read_to_string(p)
+                .map(|s| s.chars().take(2000).collect())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        (exists, preview)
+    };
+    serde_json::json!({ "path": path, "exists": exists, "json_preview": json_preview })
+}
+
+#[tauri::command]
+pub fn set_mcp_config(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<String, String> {
+    let path = path.trim().replace('"', "");
+    if !path.is_empty() {
+        let p = std::path::Path::new(&path);
+        if !p.exists() {
+            return Err(format!("MCP 配置文件不存在：{path}"));
+        }
+        // 基本格式校验：必须是包含 mcpServers 的 JSON
+        let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("MCP JSON 格式错误：{e}"))?;
+        if v.get("mcpServers").is_none() {
+            return Err("MCP JSON 必须包含顶层 mcpServers 对象".into());
+        }
+    }
+    state.db.set_setting("mcp_config_path", &path)?;
+    Ok(if path.is_empty() {
+        "已禁用 MCP server".to_string()
+    } else {
+        format!("MCP 配置已设为 {path}，下次启动推理时生效；仅启用可信 MCP server")
+    })
+}
+
+/// 秒级性能评测：模型已加载时用短请求测 TTFT 与生成速度（几秒完成）。
+/// 注意：不重新加载模型（那要几十秒），直接对已运行的 /v1 服务发一个小请求。
+#[tauri::command]
+pub async fn quick_bench(
+    state: State<'_, Arc<AppState>>,
+    prompt: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let (running, port) = {
+        let g = state.llama.lock().unwrap();
+        match g.as_ref() {
+            Some(p) => (true, p.port),
+            None => (false, crate::common::protocol::LLAMA_PORT_DEFAULT),
+        }
+    };
+    if !running {
+        return Err("推理服务未运行——请先启动服务并等待「可对话」后再评测".into());
+    }
+    let base = format!("http://127.0.0.1:{port}");
+    // 先探测健康状态
+    let client = reqwest::Client::new();
+    if !client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+    {
+        return Err("模型尚未加载完成（/health 未通过），请稍候再评测".into());
+    }
+
+    let prompt = prompt.unwrap_or_else(|| "用一句话介绍你自己。".to_string());
+    let body = serde_json::json!({
+        "messages": [{ "role": "user", "content": prompt }],
+        "max_tokens": 64,
+        "temperature": 0.0,
+        "stream": true,
+    });
+    let start = std::time::Instant::now();
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("评测请求失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("评测请求 HTTP {}", resp.status()));
+    }
+    let mut stream = resp.bytes_stream();
+    use futures_util::StreamExt;
+    let mut first_token_ms: Option<u64> = None;
+    let mut token_count = 0usize;
+    let mut buf = String::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf.find("\n\n") {
+            let line = buf[..pos].to_string();
+            buf = buf[pos + 2..].to_string();
+            for l in line.lines() {
+                let t = l.trim();
+                if !t.starts_with("data:") || t.contains("[DONE]") {
+                    continue;
+                }
+                let payload = t[5..].trim();
+                if let Ok(j) = serde_json::from_str::<serde_json::Value>(payload) {
+                    if let Some(delta) = j["choices"][0]["delta"]["content"].as_str() {
+                        if !delta.is_empty() {
+                            if first_token_ms.is_none() {
+                                first_token_ms = Some(start.elapsed().as_millis() as u64);
+                            }
+                            // 粗略按 4 字符/token 计（中英文混合近似），够用于方案对比
+                            token_count += (delta.chars().count() + 3) / 4;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let total_ms = start.elapsed().as_millis() as u64;
+    let tok_s = if total_ms > 0 {
+        (token_count as f64) / (total_ms as f64 / 1000.0)
+    } else {
+        0.0
+    };
+    Ok(serde_json::json!({
+        "first_token_ms": first_token_ms,
+        "total_ms": total_ms,
+        "tokens_approx": token_count,
+        "tokens_per_sec": (tok_s * 10.0).round() / 10.0,
+        "note": "TTFT=首字延迟；tok/s 为近似值（按 4 字符/token 估算）",
+    }))
 }
 
 #[tauri::command]

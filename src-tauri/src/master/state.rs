@@ -127,6 +127,8 @@ pub struct LlamaStatusView {
     pub model_size: Option<u64>,
     /// 上次退出的中文原因诊断（OOM 等）
     pub last_exit_reason: Option<String>,
+    /// 当前计算模式：0 自动 / 1 CPU / 2 GPU
+    pub compute_mode: i64,
 }
 
 pub struct AppState {
@@ -246,6 +248,11 @@ impl AppState {
         let ready = self.llama_ready.load(Ordering::Relaxed);
         let logs = self.llama_logs.lock().unwrap().clone();
         let guard = self.llama.lock().unwrap();
+        let compute_mode = self
+            .db
+            .get_setting("compute_mode")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
         match guard.as_ref() {
             Some(p) => {
                 let progress = Some(Self::progress_from(&logs, ready, p.started_at));
@@ -263,6 +270,7 @@ impl AppState {
                     chat_ready: ready,
                     model_size: Some(p.model_size),
                     last_exit_reason: self.llama_exit_reason.lock().unwrap().clone(),
+                    compute_mode,
                     base_url: format!("http://127.0.0.1:{}", p.port),
                 }
             }
@@ -280,6 +288,7 @@ impl AppState {
                 chat_ready: false,
                 model_size: None,
                 last_exit_reason: self.llama_exit_reason.lock().unwrap().clone(),
+                compute_mode,
                 base_url: format!(
                     "http://127.0.0.1:{}",
                     crate::common::protocol::LLAMA_PORT_DEFAULT

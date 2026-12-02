@@ -130,9 +130,14 @@ impl RpcRunner {
     }
 
     /// 启动（若已运行则直接返回 Ok(false)）。
-    /// `gpu_device`：-1 = 自动（Vulkan 默认顺序，可能撞上核显——启动后由
-    /// 自动选优监视器修正），>=0 = 用 GGML_VK_VISIBLE_DEVICES 锁定 Vulkan 设备。
-    pub fn ensure_running(self: &Arc<Self>, port: u16, gpu_device: i64) -> Result<bool, String> {
+    /// `gpu_device`：-1 = 自动，>=0 = Vulkan 设备索引。
+    /// `mode`：0 自动 / 1 CPU（只加载 CPU 后端）/ 2 GPU（Vulkan）。
+    pub fn ensure_running(
+        self: &Arc<Self>,
+        port: u16,
+        gpu_device: i64,
+        mode: i64,
+    ) -> Result<bool, String> {
         {
             let mut inner = self.inner.lock().unwrap();
             if let Some(p) = inner.proc.as_mut() {
@@ -153,9 +158,17 @@ impl RpcRunner {
 
         let mut cmd = base_command(&exe);
         cmd.arg("-H").arg("0.0.0.0").arg("-p").arg(port.to_string()).arg("-c");
-        if gpu_device >= 0 {
+        let cmode = crate::common::compute_mode::ComputeMode::from_i64(mode);
+        if cmode == crate::common::compute_mode::ComputeMode::Cpu {
+            // 仅加载 CPU 后端：显式屏蔽 Vulkan（核显/独显都不参与）
+            cmd.env("GGML_VK_DISABLE", "1");
+            self.last_gpu_device.store(-1, Ordering::Relaxed);
+        } else if gpu_device >= 0 {
             // 锁定 Vulkan 设备（用户手动选择或自动选优结果）
             cmd.env("GGML_VK_VISIBLE_DEVICES", gpu_device.to_string());
+            self.last_gpu_device.store(gpu_device, Ordering::Relaxed);
+        } else {
+            self.last_gpu_device.store(-1, Ordering::Relaxed);
         }
         cmd.env("LLAMA_CACHE", paths::cache_dir());
         cmd.current_dir(exe.parent().unwrap_or(std::path::Path::new(".")));
@@ -261,7 +274,7 @@ impl RpcRunner {
                         // 看护任务持有不到 state，auto 修正器/用户手动设置已把结果
                         // 写回 DB；这里用 last_gpu_device 记录的值。
                         let dev = this.last_gpu_device.load(Ordering::Relaxed);
-                        if let Err(e) = this.ensure_running(port, dev) {
+                        if let Err(e) = this.ensure_running(port, dev, 0) {
                             this.push_log(format!("[看护] 重启失败：{e}"));
                             break;
                         }

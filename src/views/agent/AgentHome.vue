@@ -109,6 +109,21 @@ async function setGpuDevice(index: number) {
   }
 }
 
+async function setComputeMode(mode: number) {
+  try {
+    ElMessage.success(await api.setAgentComputeMode(mode));
+    refresh();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+const COMPUTE_MODES = [
+  { label: "自动（按硬件能力推荐）", value: 0 },
+  { label: "CPU 计算（不用显卡）", value: 1 },
+  { label: "GPU 计算（Vulkan）", value: 2 },
+];
+
 let timer: number | undefined;
 onMounted(() => {
   refresh();
@@ -216,6 +231,20 @@ onUnmounted(() => {
               :model-value="st.autostart"
               @change="(v: boolean) => toggleAutostart(v)"
             />
+          </span>
+        </div>
+        <div style="margin-top: 12px; display: flex; align-items: center; gap: 8px">
+          <span class="hint" style="flex-shrink: 0">计算模式</span>
+          <el-select
+            :model-value="st.compute_mode ?? 0"
+            size="small"
+            style="width: 210px"
+            @change="(v: number) => setComputeMode(v)"
+          >
+            <el-option v-for="m in COMPUTE_MODES" :key="m.value" :label="m.label" :value="m.value" />
+          </el-select>
+          <span class="hint" v-if="st.capability?.recommend != null">
+            硬件推荐：{{ COMPUTE_MODES[st.capability.recommend]?.label }}（{{ st.capability.reason }}）
           </span>
         </div>
         <div style="margin-top: 12px; display: flex; align-items: center; gap: 8px">

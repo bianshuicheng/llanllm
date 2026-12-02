@@ -15,6 +15,24 @@ const dark = ref(false);
 const hfMirror = ref("https://huggingface.co");
 const autostart = ref(false);
 const gpuSel = ref<{ devices: { index: number; name: string }[]; current: number } | null>(null);
+const mcp = ref<{ path: string; exists: boolean; json_preview: string } | null>(null);
+
+async function setMcp() {
+  try {
+    const { value } = await ElMessageBox.prompt(
+      "输入 MCP 配置文件路径（Cursor 兼容 JSON，留空禁用）。\n格式：{\"mcpServers\":{\"名称\":{\"command\":\"可执行文件\",\"args\":[]}}}\n\n⚠️ 仅启用可信 MCP server——子进程继承 llama-server 权限。",
+      "MCP server 配置",
+      {
+        inputValue: mcp.value?.path || "",
+        inputPlaceholder: "D:\\llanllm\\mcp.json（留空=禁用）",
+      },
+    );
+    ElMessage.success(await api.setMcpConfig(value.trim()));
+    mcp.value = await api.getMcpConfig();
+  } catch (e) {
+    if (String(e) !== "cancel" && String(e) !== "close") ElMessage.error(String(e));
+  }
+}
 
 async function setGpu(index: number) {
   try {
@@ -117,6 +135,11 @@ onMounted(async () => {
   } catch {
     /* ignore */
   }
+  try {
+    mcp.value = await api.getMcpConfig();
+  } catch {
+    /* ignore */
+  }
 });
 </script>
 
@@ -172,6 +195,24 @@ onMounted(async () => {
         <span>深色模式</span>
         <el-switch :model-value="dark" @change="(v: boolean) => toggleDark(v)" />
       </div>
+    </el-card>
+
+    <el-card shadow="never" style="margin-bottom: 16px">
+      <template #header>AI MCP 工具（调试优化）</template>
+      <el-alert
+        type="warning"
+        :closable="false"
+        title="⚠️ 仅添加可信的 MCP server——MCP 子进程继承 llama-server 权限（含文件/命令访问能力）。此功能走 llama.cpp 的 --mcp-servers-config，仅本地使用。"
+        style="margin-bottom: 10px"
+      />
+      <div class="row">
+        <span>配置文件：{{ mcp?.path || "未配置" }}</span>
+        <el-button size="small" @click="setMcp">设置…</el-button>
+      </div>
+      <pre v-if="mcp?.exists" class="mcp-preview">{{ mcp.json_preview }}</pre>
+      <p class="hint">
+        Cursor 兼容 JSON，例如：{"mcpServers":{"filesystem":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","D:\\data"]}}}
+      </p>
     </el-card>
 
     <el-card shadow="never" style="margin-bottom: 16px">
@@ -239,5 +280,16 @@ onMounted(async () => {
   color: var(--el-text-color-secondary);
   font-size: 12.5px;
   line-height: 1.7;
+}
+.mcp-preview {
+  background: var(--el-fill-color-light);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 </style>

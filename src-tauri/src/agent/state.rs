@@ -26,6 +26,8 @@ pub struct AgentState {
     rpc_port_setting: AtomicU16,
     /// 计算 GPU 选择：-1 = 自动（专用显存最大者优先），>=0 = Vulkan 设备索引
     gpu_device: AtomicI64,
+    /// 计算模式：0 自动 / 1 CPU / 2 GPU
+    compute_mode: AtomicI64,
     ui_logs: Mutex<Vec<String>>,
     app: Mutex<Option<tauri::AppHandle>>,
     /// 广播发现到的主控：master_id → (ip, ctl_port)
@@ -71,6 +73,10 @@ impl AgentState {
             .get_setting("gpu_device_index")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(-1);
+        let compute_mode = db
+            .get_setting("compute_mode")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
 
         Ok(AgentState {
             db,
@@ -85,6 +91,7 @@ impl AgentState {
             bootstrap: Mutex::new(None),
             rpc_port_setting: AtomicU16::new(rpc_port),
             gpu_device: AtomicI64::new(gpu_device),
+            compute_mode: AtomicI64::new(compute_mode),
             ui_logs: Mutex::new(Vec::new()),
             app: Mutex::new(None),
             discovered: Mutex::new(HashMap::new()),
@@ -282,13 +289,22 @@ impl AgentState {
         let _ = self.db.set_setting("gpu_device_index", &idx.to_string());
     }
 
+    pub fn compute_mode(&self) -> i64 {
+        self.compute_mode.load(Ordering::Relaxed)
+    }
+
+    pub fn set_compute_mode(&self, mode: i64) {
+        self.compute_mode.store(mode, Ordering::Relaxed);
+        let _ = self.db.set_setting("compute_mode", &mode.to_string());
+    }
+
     /// 启动 rpc-server 并附自动选优监视。
     /// auto 模式（-1）下：等 rpc 日志出现 Vulkan 设备列表，若 device 0 不是
     /// 「专用显存最大的独显」则自动切换并重启（用户手动设置过则跳过）。
     pub fn start_rpc_with_autopick(self: &Arc<Self>) {
         let port = self.rpc_port_setting();
         let dev = self.gpu_device();
-        match self.rpc.ensure_running(port, dev) {
+        match self.rpc.ensure_running(port, dev, self.compute_mode()) {
             Ok(true) => self.push_ui_log(format!(
                 "rpc-server 已启动（端口 {port}，GPU {}）",
                 if dev >= 0 {
@@ -434,6 +450,10 @@ impl AgentState {
 pub fn spawn_auto_gpu_pick(state: Arc<AgentState>) {
     tauri::async_runtime::spawn(async move {
         for _ in 0..40 {
+            // CPU 模式不枚举 GPU（无需选卡）
+            if state.compute_mode() == 1 {
+                return;
+            }
             if state.gpu_device() >= 0 {
                 return;
             }
@@ -453,7 +473,7 @@ pub fn spawn_auto_gpu_pick(state: Arc<AgentState>) {
                     let port = state.rpc_port_setting();
                     let _ = state.rpc.stop();
                     tokio::time::sleep(Duration::from_millis(800)).await;
-                    match state.rpc.ensure_running(port, best as i64) {
+                    match state.rpc.ensure_running(port, best as i64, state.compute_mode()) {
                         Ok(_) => state.push_ui_log("rpc-server 已切换 GPU 重启".into()),
                         Err(e) => state.push_ui_log(format!("切换 GPU 重启失败：{e}")),
                     }

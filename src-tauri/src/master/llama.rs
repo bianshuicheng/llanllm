@@ -39,6 +39,10 @@ pub fn start_llama(
     rpc_targets: Vec<String>,
     start_nodes: Vec<String>,
     gpu_device: i64,
+    /// 计算模式：0 自动 / 1 CPU / 2 GPU
+    compute_mode: i64,
+    /// MCP server 配置文件路径（Cursor 兼容 JSON；空=不启用）
+    mcp_config_path: Option<String>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     // 新一轮启动：清空上次的退出诊断
@@ -67,13 +71,29 @@ pub fn start_llama(
     if !rpc_targets.is_empty() {
         cmd.arg("--rpc").arg(rpc_targets.join(","));
     }
-    cmd.arg("-ngl").arg(ngl.to_string());
+    // 计算模式：CPU = --device none + -ngl 0（纯 CPU 推理）；GPU/auto 正常
+    let mode = crate::common::compute_mode::ComputeMode::from_i64(compute_mode);
+    let effective_ngl = if mode == crate::common::compute_mode::ComputeMode::Cpu {
+        0
+    } else {
+        ngl
+    };
+    cmd.arg("-ngl").arg(effective_ngl.to_string());
+    if mode == crate::common::compute_mode::ComputeMode::Cpu {
+        cmd.arg("--device").arg("none");
+    }
     cmd.arg("--ctx-size").arg(ctx_size.to_string());
     cmd.arg("--host").arg("0.0.0.0");
     cmd.arg("--port").arg(port.to_string());
-    if gpu_device >= 0 {
+    if gpu_device >= 0 && mode != crate::common::compute_mode::ComputeMode::Cpu {
         // 锁定本机 Vulkan 设备（用户手动选择或自动选优结果）
         cmd.env("GGML_VK_VISIBLE_DEVICES", gpu_device.to_string());
+    }
+    // MCP：llama.cpp b12318 支持 --mcp-servers-config（Cursor 兼容 JSON，stdio）
+    if let Some(p) = &mcp_config_path {
+        if std::path::Path::new(p).exists() {
+            cmd.arg("--mcp-servers-config").arg(p);
+        }
     }
     cmd.env("LLAMA_CACHE", paths::cache_dir());
     cmd.current_dir(exe.parent().unwrap_or(std::path::Path::new(".")));
@@ -90,7 +110,7 @@ pub fn start_llama(
             model_path,
             if rpc_targets.is_empty() { "仅本机".to_string() } else { rpc_targets.join(",") },
             ctx_size,
-            ngl,
+            effective_ngl,
             port,
             format_bytes(md.len()),
             if gpu_device >= 0 {

@@ -44,6 +44,18 @@ export const api = {
   llamaStop: () => invoke<LlamaStatus>("llama_stop"),
   llamaStatus: () => invoke<LlamaStatus>("llama_status"),
   llamaNodesProgress: () => invoke<NodeProgress[]>("llama_nodes_progress"),
+  quickBench: (prompt?: string) =>
+    invoke<{
+      first_token_ms: number | null;
+      total_ms: number;
+      tokens_approx: number;
+      tokens_per_sec: number;
+      note: string;
+    }>("quick_bench", { prompt: prompt ?? null }),
+  setComputeMode: (mode: number) => invoke<string>("set_compute_mode", { mode }),
+  getMcpConfig: () =>
+    invoke<{ path: string; exists: boolean; json_preview: string }>("get_mcp_config"),
+  setMcpConfig: (path: string) => invoke<string>("set_mcp_config", { path }),
   nodeRequest: (nodeId: string, method: string, params: object) =>
     invoke<unknown>("node_request", { nodeId, method, params }),
   clearNodeCache: (nodeId: string) => invoke<string>("clear_node_cache", { nodeId }),
@@ -62,6 +74,8 @@ export const api = {
   agentAutostartSet: (enabled: boolean) => invoke<boolean>("agent_autostart_set", { enabled }),
   setAgentGpuDevice: (index: number) =>
     invoke<string>("set_agent_gpu_device", { index }),
+  setAgentComputeMode: (mode: number) =>
+    invoke<string>("set_agent_compute_mode", { mode }),
   masterGpuDevices: () =>
     invoke<{ devices: GpuDeviceOption[]; current: number }>("master_gpu_devices"),
   setMasterGpuDevice: (index: number) => invoke<string>("set_master_gpu_device", { index }),

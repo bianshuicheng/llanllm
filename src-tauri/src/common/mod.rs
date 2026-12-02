@@ -1,5 +1,6 @@
 pub mod autostart;
 pub mod bootstrap;
+pub mod compute_mode;
 pub mod crypto;
 pub mod db;
 pub mod elevate;
