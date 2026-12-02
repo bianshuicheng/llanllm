@@ -7,3 +7,4 @@ pub mod paths;
 pub mod proc;
 pub mod protocol;
 pub mod sysinfo;
+pub mod tray;

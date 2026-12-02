@@ -71,6 +71,15 @@ pub fn run() {
                     st.start_rpc_with_autopick();
                 });
             }
+            // 系统托盘：点叉号隐藏到托盘后台运行（常驻心跳 + rpc-server）
+            crate::common::tray::intercept_close(app.handle());
+            crate::common::tray::setup_tray(
+                app.handle(),
+                "LLM 被控端（后台运行中）",
+                "显示被控端",
+                "退出被控端（停止 rpc-server）",
+            )?;
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -88,7 +97,7 @@ pub fn run() {
             set_agent_gpu_device,
         ])
         .run(tauri::generate_context!())
-        .expect("被控端启动失败");
+        .ok(); // 托盘「退出」触发 app.exit()，此处正常返回（子进程由 Job Object 整树终止）
 }
 
 #[tauri::command]

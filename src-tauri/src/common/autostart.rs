@@ -104,23 +104,25 @@ fn delete_run_key() {
 // —— 计划任务（被控：登录触发 + 最高权限 = 开机零弹窗） ——
 
 fn task_exists() -> bool {
-    schtasks(&["Query", "/TN", TASK_NAME]).is_ok()
+    // schtasks 动作参数必须带斜杠（/Query）——漏斜杠会报「无效参数/选项 'Query'」
+    schtasks(&["/Query", "/TN", TASK_NAME]).is_ok()
 }
 
 fn create_task() -> Result<(), String> {
     let exe = exe_quoted()?;
-    // ONLOGON + HIGHEST：登录即以最高权限静默启动；延迟 30s 等网络就绪。
+    // ONLOGON + HIGHEST：登录即以最高权限静默启动（requireAdministrator 程序
+    // 走 Run 键每次开机都弹 UAC，计划任务不弹）。
     // 创建 /RL HIGHEST 任务需要管理员——被控端 requireAdministrator 常驻满足。
     schtasks(&[
-        "Create", "/TN", TASK_NAME, "/TR", &exe, "/SC", "ONLOGON",
-        "/RL", "HIGHEST", "/DELAY", "0000:30", "/F",
+        "/Create", "/TN", TASK_NAME, "/TR", &exe, "/SC", "ONLOGON",
+        "/RL", "HIGHEST", "/F",
     ])
     .map(|_| ())
     .map_err(|e| format!("创建自启计划任务失败: {e}"))
 }
 
 fn delete_task() {
-    let _ = schtasks(&["Delete", "/TN", TASK_NAME, "/F"]);
+    let _ = schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]);
 }
 
 // —— 对外接口 ——

@@ -92,6 +92,15 @@ pub fn run() {
                 auto_open_firewall(handle, state).await;
             });
 
+            // 系统托盘：点叉号隐藏到托盘后台运行，llama-server 继续服务局域网
+            crate::common::tray::intercept_close(app.handle());
+            crate::common::tray::setup_tray(
+                app.handle(),
+                "LLM 局域网推理 · 主控台（后台运行中）",
+                "显示主控台",
+                "退出主控（停止所有子进程）",
+            )?;
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -136,7 +145,7 @@ pub fn run() {
             set_hf_mirror,
         ])
         .run(tauri::generate_context!())
-        .expect("主控端启动失败");
+        .ok(); // 托盘「退出」触发 app.exit()，此处正常返回（子进程由 Job Object 整树终止）
 }
 
 // ———————— 命令 ————————

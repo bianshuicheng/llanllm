@@ -1,6 +1,6 @@
 [package]
 name = "llanllm"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 
 [lib]
@@ -29,7 +29,7 @@ master = []
 agent = []
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
 tauri-plugin-opener = "2"
