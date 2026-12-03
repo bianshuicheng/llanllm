@@ -89,7 +89,12 @@ impl RpcRunner {
         let logs = self.logs.lock().unwrap().clone();
         // rpc-server 启动时会打印权威的 "Devices:" 列表（CUDA0/Vulkan0…），
         // 优先用它；后端日志行作为补充（更早出现、过滤时也可见）。
-        let mut cur = crate::common::device::parse_list_devices(&logs.join("
+        // 日志行带 "[rpc] " 前缀，解析权威设备块前先去掉（前缀在行首会遮挡后端名）
+        let raw: Vec<String> = logs
+            .iter()
+            .map(|l| l.trim_start_matches("[rpc] ").to_string())
+            .collect();
+        let mut cur = crate::common::device::parse_list_devices(&raw.join("
 "));
         for d in crate::common::device::parse_vulkan_log_devices(&logs)
             .into_iter()
