@@ -5,6 +5,7 @@ import { api, listenEvent } from "../../api";
 import { fmtBps, fmtBytes, fmtPct, gpuKindLabel } from "../../types";
 import type { BackendDevice, BootstrapToken, CudaStatus, DeviceChoice, NodeView, PinInfo } from "../../types";
 
+const NL = String.fromCharCode(10);
 const nodes = ref<NodeView[]>([]);
 const loading = ref(false);
 const discoveryError = ref("");
@@ -374,9 +375,9 @@ async function setDetailGpu(value: string) {
   if (value === "cuda-missing") {
     try {
       await ElMessageBox.confirm(
-        "该节点检测到 NVIDIA 显卡，但 CUDA 组件未安装。
-
-下载后节点可使用 CUDA 后端；也可以先改用可用的 CPU/Vulkan 后端。",
+        "该节点检测到 NVIDIA 显卡，但 CUDA 组件未安装。" +
+          NL + NL +
+          "下载后节点可使用 CUDA 后端；也可以先改用可用的 CPU/Vulkan 后端。",
         "节点 CUDA 组件未安装",
         {
           confirmButtonText: "由节点下载",
@@ -480,16 +481,21 @@ async function nodeCudaDownload() {
   const m = detailCuda.value.manifest;
   try {
     await ElMessageBox.confirm(
-      `由节点「${detail.value.hostname}」自行下载 CUDA 组件：
-` +
-        `预计下载 ${fmtBytes(m.size)}，安装占用约 ${fmtBytes(m.install_bytes)}。
-` +
+      "由节点「" +
+        detail.value.hostname +
+        "」自行下载 CUDA 组件：" +
+        NL +
+        "预计下载 " +
+        fmtBytes(m.size) +
+        "，安装占用约 " +
+        fmtBytes(m.install_bytes) +
+        "。" +
+        NL +
         (detailCuda.value.download_allowed
           ? "该节点已授权下载。"
           : "该节点尚未授权下载，请先打开「允许下载 CUDA」。") +
-        "
-
-只有这次点击会触发下载，不会自动重试。",
+        NL + NL +
+        "只有这次点击会触发下载，不会自动重试。",
       "节点下载并安装 CUDA",
       { confirmButtonText: "开始下载", cancelButtonText: "取消", type: "warning" },
     );
@@ -509,9 +515,10 @@ async function relayCudaToNode() {
   if (!detail.value) return;
   try {
     await ElMessageBox.confirm(
-      `由主控下载并转发给节点「${detail.value.hostname}」？
-
-` +
+      "由主控下载并转发给节点「" +
+        detail.value.hostname +
+        "」？" +
+        NL + NL +
         "适用于节点无法访问下载源的内网环境。主控会先校验组件包，再经加密控制通道分块传输；" +
         "节点会重新计算 SHA-256 并做运行时探测。传输同样需要目标节点的下载许可。",
       "主控代下并转发",

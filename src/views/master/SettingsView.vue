@@ -14,6 +14,7 @@ const info = ref<{
 } | null>(null);
 const dark = ref(false);
 const timers: number[] = [];
+const NL = String.fromCharCode(10);
 const hfMirror = ref("https://huggingface.co");
 const autostart = ref(false);
 const gpuSel = ref<DeviceList | null>(null);
@@ -60,16 +61,20 @@ async function downloadCuda(skipConfirm = false) {
   if (!skipConfirm) {
     try {
       await ElMessageBox.confirm(
-        `目标设备：本机 ${c.nvidia_name || ""}
-` +
-          `预计下载 ${fmtBytes(c.manifest.size)}，安装后占用约 ${fmtBytes(c.manifest.install_bytes)}。
-` +
+        "目标设备：本机 " +
+          (c.nvidia_name || "") +
+          NL +
+          "预计下载 " +
+          fmtBytes(c.manifest.size) +
+          "，安装后占用约 " +
+          fmtBytes(c.manifest.install_bytes) +
+          "。" +
+          NL +
           (c.driver_present
             ? "已检测到 NVIDIA 驱动（nvcuda.dll）。"
             : "⚠️ 未检测到 NVIDIA 驱动（nvcuda.dll）：本功能不安装显卡驱动，装好驱动后 CUDA 才能启用。") +
-          "
-
-CUDA 组件仅在你点击后下载，不会自动触发。",
+          NL + NL +
+          "CUDA 组件仅在你点击后下载，不会自动触发。",
         "下载并安装 CUDA 组件",
         { confirmButtonText: "下载并安装", cancelButtonText: "取消", type: "warning" },
       );
@@ -134,9 +139,9 @@ async function setGpuChoice(value: string) {
   if (value === "cuda-missing") {
     try {
       await ElMessageBox.confirm(
-        "CUDA 组件尚未安装。
-
-下载后可让本机 NVIDIA 显卡使用 CUDA 后端；也可以先改用可用的 CPU/Vulkan 后端。",
+        "CUDA 组件尚未安装。" +
+          NL + NL +
+          "下载后可让本机 NVIDIA 显卡使用 CUDA 后端；也可以先改用可用的 CPU/Vulkan 后端。",
         "CUDA 组件未安装",
         {
           confirmButtonText: "下载 CUDA 组件",
