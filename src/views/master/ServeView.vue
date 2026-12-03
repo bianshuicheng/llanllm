@@ -4,6 +4,7 @@ import { ElMessage } from "element-plus";
 import { api } from "../../api";
 import {
   fmtBps,
+  fmtPct,
   fmtUptime,
   type LlamaStatus,
   type ModelRow,
@@ -68,7 +69,43 @@ function loadChat() {
 
 const chatReady = computed(() => !!status.value?.chat_ready);
 const loadingPhase = computed(() => status.value?.progress ?? null);
+const progressPct = computed(() => {
+  const p = loadingPhase.value?.percent;
+  if (p == null || !Number.isFinite(p)) return 0;
+  return Math.min(99.99, Math.max(0, p));
+});
 const onlinePairedNodes = computed(() => nodes.value.filter((n) => n.paired && n.online));
+
+const STAGE_LABELS: Record<string, string> = {
+  backend_init: "GPU 后端初始化",
+  weight_load: "权重装载",
+  kv_cache: "KV 缓存分配",
+  compute_buffer: "计算缓冲分配",
+  warmup: "预热",
+  node_lost: "节点连接中断",
+  model_invalid: "模型文件无效",
+  unknown: "原因待确认",
+};
+const KIND_LABELS: Record<string, string> = {
+  device: "显存不足",
+  shared: "核显共享内存不足",
+  system: "整机内存/提交不足",
+  node_device: "远端节点资源不足",
+  unknown: "资源类型未确认",
+};
+function stageLabel(stage: string): string {
+  return STAGE_LABELS[stage] || stage;
+}
+function kindLabel(kind: string): string {
+  return KIND_LABELS[kind] || kind;
+}
+function failureLocation(): string {
+  const f = status.value?.failure;
+  if (!f) return "";
+  if (f.endpoint) return `节点 ${f.endpoint}`;
+  const req = status.value?.backend_evidence?.requested;
+  return req ? `本机（${req}）` : "本机";
+}
 
 async function refresh() {
   try {
@@ -375,7 +412,7 @@ onUnmounted(() => {
               <span>推理服务控制</span>
               <el-tag v-if="chatReady" type="success">可对话</el-tag>
               <el-tag v-else-if="status?.running" type="warning">
-                {{ loadingPhase?.phase || "加载中" }} {{ loadingPhase?.percent ?? 0 }}%
+                {{ loadingPhase?.phase || "加载中" }} {{ fmtPct(loadingPhase?.percent, false) }}%
               </el-tag>
               <el-tag v-else type="info">未运行</el-tag>
             </div>
@@ -383,7 +420,8 @@ onUnmounted(() => {
 
           <el-progress
             v-if="status?.running && !chatReady && loadingPhase"
-            :percentage="loadingPhase.percent"
+            :percentage="progressPct"
+            :format="() => `${fmtPct(loadingPhase?.percent, false)}%`"
             :stroke-width="14"
             striped
             striped-flow
@@ -396,6 +434,89 @@ onUnmounted(() => {
           >
             {{ loadingPhase.phase }} · 已耗时 {{ fmtUptime(status.uptime_s) }}（就绪判定来自
             /health 探测，不是估算）
+          </div>
+
+          <el-alert
+            v-if="status?.failure"
+            type="error"
+            :closable="false"
+            style="margin-bottom: 14px"
+          >
+            <template #title>
+              <b>启动失败：{{ stageLabel(status.failure.stage) }}（{{ kindLabel(status.failure.kind) }}）</b>
+            </template>
+            <div class="failure-body">
+              <div><b>哪台电脑：</b>{{ failureLocation() }}</div>
+              <div>
+                <b>哪张卡/后端：</b>{{ status.backend_evidence?.requested || "见下方日志与证据" }}
+              </div>
+              <div><b>哪一阶段：</b>{{ stageLabel(status.failure.stage) }} · {{ status.failure.summary }}</div>
+              <div>
+                <b>证据：</b>
+                <ul v-if="status.failure.evidence.length" class="evidence">
+                  <li v-for="(e, i) in status.failure.evidence" :key="i"><code>{{ e }}</code></li>
+                </ul>
+                <span v-else class="hint">日志未包含可引用的错误行</span>
+              </div>
+              <div>
+                <b>可执行动作：</b>
+                <ul>
+                  <li v-for="(s, i) in status.failure.suggestions" :key="i">{{ s }}</li>
+                </ul>
+              </div>
+              <div>
+                <b>下一步：</b>
+                {{
+                  status.plan_history?.length
+                    ? status.plan_history[status.plan_history.length - 1]
+                    : "修正上述问题后重新启动；完整日志在页面底部。"
+                }}
+              </div>
+            </div>
+          </el-alert>
+          <el-alert
+            v-else-if="status?.last_exit_reason && !status?.running"
+            type="error"
+            :closable="false"
+            title="上次运行失败"
+            :description="status.last_exit_reason"
+            style="margin-bottom: 14px"
+          />
+
+          <div
+            v-if="
+              status &&
+              (status.running || status.backend_evidence?.initialized || status.backend_evidence?.requested)
+            "
+            style="margin-bottom: 14px"
+          >
+            <div class="card-head" style="margin-bottom: 6px">
+              <span>后端证据（请求 / 已初始化 / 本次分配）</span>
+              <span class="hint">来自真实启动日志，未知项显示「等待上报」</span>
+            </div>
+            <el-descriptions :column="3" size="small" border>
+              <el-descriptions-item label="请求">
+                {{ status.backend_evidence?.requested || "等待上报" }}
+              </el-descriptions-item>
+              <el-descriptions-item label="已初始化">
+                {{ status.backend_evidence?.initialized || "等待上报" }}
+              </el-descriptions-item>
+              <el-descriptions-item label="本次分配">
+                {{ status.backend_evidence?.assignment || "等待上报" }}
+              </el-descriptions-item>
+            </el-descriptions>
+            <div v-if="status.backend_evidence?.note" class="hint" style="margin-top: 6px">
+              ⚠️ {{ status.backend_evidence.note }}
+            </div>
+          </div>
+
+          <div v-if="status?.plan_history?.length" style="margin-bottom: 14px">
+            <div class="card-head" style="margin-bottom: 6px">
+              <span>本次启动计划记录（原方案 → 自动调整 → 最终配置）</span>
+            </div>
+            <ul class="plan-history">
+              <li v-for="(p, i) in status.plan_history" :key="i">{{ p }}</li>
+            </ul>
           </div>
 
           <el-form label-width="110px" label-position="left">
@@ -431,7 +552,7 @@ onUnmounted(() => {
                   :value="m.value"
                 />
               </el-select>
-              <span class="hint">CPU 模式用 --device none + -ngl 0；GPU 模式走 Vulkan；下次启动生效</span>
+              <span class="hint">CPU 模式用 --device none + -ngl 0；GPU 模式自动选择 CUDA / Vulkan；下次启动生效</span>
             </el-form-item>
             <el-form-item label="服务端口">
               <el-input-number v-model="port" :min="1024" :max="65535" />
@@ -515,7 +636,8 @@ onUnmounted(() => {
             <div v-for="n in nodeProgress" :key="n.id" class="node-progress-row">
               <span class="node-progress-name">{{ n.hostname }}</span>
               <el-progress
-                :percentage="n.pct ?? 0"
+                :percentage="Math.min(chatReady ? 100 : 99.99, Math.max(0, n.pct ?? 0))"
+                :format="() => `${fmtPct(n.pct, chatReady)}%`"
                 :stroke-width="10"
                 :status="chatReady ? 'success' : undefined"
                 style="flex: 1"
@@ -601,6 +723,26 @@ onUnmounted(() => {
 .actions {
   display: flex;
   gap: 10px;
+}
+.failure-body {
+  font-size: 13px;
+  line-height: 1.7;
+}
+.failure-body ul {
+  margin: 2px 0 2px 18px;
+  padding: 0;
+}
+.evidence code {
+  font-size: 11px;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+.plan-history {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  line-height: 1.7;
 }
 .thinking-row {
   display: flex;

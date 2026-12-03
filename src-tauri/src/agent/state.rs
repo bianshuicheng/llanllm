@@ -2,6 +2,7 @@
 
 use crate::agent::rpc_runner::RpcRunner;
 use crate::common::db::Db;
+use crate::common::device::DeviceChoice;
 use crate::common::paths;
 use crate::common::sysinfo::{gpu_live_metrics, GpuInfo, MetricsCollector};
 use std::collections::HashMap;
@@ -24,8 +25,12 @@ pub struct AgentState {
     /// 长期有效（可被主控作废），不设本地 TTL。
     bootstrap: Mutex<Option<(String, String)>>,
     rpc_port_setting: AtomicU16,
-    /// 计算 GPU 选择：-1 = 自动（专用显存最大者优先），>=0 = Vulkan 设备索引
+    /// 旧版计算 GPU 选择（Vulkan 索引，-1=自动）；仅用于迁移
     gpu_device: AtomicI64,
+    /// 两层设备选择：物理适配器 + 后端偏好（持久化为 JSON）
+    device_choice: Mutex<DeviceChoice>,
+    /// 本次运行是否已完成一次「枚举→按选择重启」核对
+    reconcile_done: std::sync::atomic::AtomicBool,
     /// 计算模式：0 自动 / 1 CPU / 2 GPU
     compute_mode: AtomicI64,
     ui_logs: Mutex<Vec<String>>,
@@ -73,6 +78,10 @@ impl AgentState {
             .get_setting("gpu_device_index")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(-1);
+        let device_choice = db
+            .get_setting("device_choice_json")
+            .and_then(|s| serde_json::from_str::<DeviceChoice>(&s).ok())
+            .unwrap_or_else(DeviceChoice::auto);
         let compute_mode = db
             .get_setting("compute_mode")
             .and_then(|s| s.parse::<i64>().ok())
@@ -91,6 +100,8 @@ impl AgentState {
             bootstrap: Mutex::new(None),
             rpc_port_setting: AtomicU16::new(rpc_port),
             gpu_device: AtomicI64::new(gpu_device),
+            device_choice: Mutex::new(device_choice),
+            reconcile_done: std::sync::atomic::AtomicBool::new(false),
             compute_mode: AtomicI64::new(compute_mode),
             ui_logs: Mutex::new(Vec::new()),
             app: Mutex::new(None),
@@ -279,14 +290,92 @@ impl AgentState {
         self.rpc_port_setting.load(Ordering::Relaxed)
     }
 
-    /// 计算 GPU 选择：-1 自动，>=0 为 Vulkan 设备索引
+    /// 兼容旧字段：返回旧版 Vulkan 索引（-1=自动）。新界面请用 device_choice()。
     pub fn gpu_device(&self) -> i64 {
         self.gpu_device.load(Ordering::Relaxed)
     }
 
+    fn persist_choice(&self, c: &DeviceChoice) -> Result<(), String> {
+        let json = serde_json::to_string(c).map_err(|e| e.to_string())?;
+        self.db.set_setting("device_choice_json", &json)?;
+        self.db.set_setting("gpu_device_index", "-1")?;
+        Ok(())
+    }
+
+    /// 读取设备选择；旧版整数索引在本次枚举可用后按「唯一匹配才迁移」处理。
+    pub fn device_choice(&self) -> DeviceChoice {
+        let cached = self.device_choice.lock().unwrap().clone();
+        if cached.pinned || cached.pending_reason.is_some() {
+            return cached;
+        }
+        let legacy = self.gpu_device.load(Ordering::Relaxed);
+        if legacy < 0 {
+            return cached;
+        }
+        let devices = self.rpc.devices();
+        if devices.is_empty() {
+            return cached; // 尚无枚举结果，保持旧索引等待迁移
+        }
+        let adapters = crate::agent::rpc_runner::agent_adapters();
+        let migrated = crate::common::device::migrate_legacy_index(legacy, &devices, &adapters);
+        if migrated.pinned {
+            let _ = self.persist_choice(&migrated);
+            self.gpu_device.store(-1, Ordering::Relaxed);
+            self.push_ui_log(format!(
+                "旧版 GPU 索引 {legacy} 已迁移为：{}",
+                migrated
+                    .adapter
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default()
+            ));
+        } else if let Some(reason) = &migrated.pending_reason {
+            self.push_ui_log(format!("设备设置待确认：{reason}"));
+        }
+        *self.device_choice.lock().unwrap() = migrated.clone();
+        migrated
+    }
+
+    pub fn set_device_choice(&self, choice: DeviceChoice) -> Result<(), String> {
+        self.persist_choice(&choice)?;
+        self.gpu_device.store(-1, Ordering::Relaxed);
+        *self.device_choice.lock().unwrap() = choice;
+        self.reconcile_done
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.emit_state();
+        Ok(())
+    }
+
+    /// 旧版按 Vulkan 索引选择：尽量迁移为物理适配器锁定。
     pub fn set_gpu_device(&self, idx: i64) {
-        self.gpu_device.store(idx, Ordering::Relaxed);
-        let _ = self.db.set_setting("gpu_device_index", &idx.to_string());
+        if idx < 0 {
+            let _ = self.set_device_choice(DeviceChoice::auto());
+            return;
+        }
+        let devices = self.rpc.devices();
+        let adapters = crate::agent::rpc_runner::agent_adapters();
+        if let Some(d) = devices
+            .iter()
+            .find(|d| d.backend == "Vulkan" && d.index == idx as usize)
+        {
+            let choice = match crate::common::device::match_adapter(d, &adapters) {
+                Some(a) => DeviceChoice::pinned_to(a, Some("Vulkan".into())),
+                None => DeviceChoice {
+                    backend: Some("Vulkan".into()),
+                    adapter: None,
+                    pinned: true,
+                    pending_reason: Some(format!(
+                        "无法把「{}」关联到物理显卡，仅锁定 Vulkan 后端；设备重排后索引可能变化。",
+                        d.name
+                    )),
+                },
+            };
+            let _ = self.set_device_choice(choice);
+        } else {
+            // 尚无枚举结果：保留旧索引，等本次日志到达后迁移
+            self.gpu_device.store(idx, Ordering::Relaxed);
+            let _ = self.db.set_setting("gpu_device_index", &idx.to_string());
+        }
     }
 
     pub fn compute_mode(&self) -> i64 {
@@ -298,17 +387,29 @@ impl AgentState {
         let _ = self.db.set_setting("compute_mode", &mode.to_string());
     }
 
-    /// 启动 rpc-server 并附自动选优监视。
-    /// auto 模式（-1）下：等 rpc 日志出现 Vulkan 设备列表，若 device 0 不是
-    /// 「专用显存最大的独显」则自动切换并重启（用户手动设置过则跳过）。
+    /// 启动 rpc-server，并在首次枚举到设备后做一次「按选择限定设备」核对。
     pub fn start_rpc_with_autopick(self: &Arc<Self>) {
         let port = self.rpc_port_setting();
-        let dev = self.gpu_device();
-        match self.rpc.ensure_running(port, dev, self.compute_mode()) {
+        let choice = self.device_choice();
+        self.reconcile_done
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        // 已在运行则先停掉，确保本次选择/模式立即生效（否则 ensure_running 直接返回 false）
+        if self.rpc.status().0 {
+            let _ = self.rpc.stop();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        match self
+            .rpc
+            .ensure_running(port, &choice, self.compute_mode())
+        {
             Ok(true) => self.push_ui_log(format!(
-                "rpc-server 已启动（端口 {port}，GPU {}）",
-                if dev >= 0 {
-                    format!("Vulkan#{dev}")
+                "rpc-server 已启动（端口 {port}，设备 {}）",
+                if choice.pinned {
+                    choice
+                        .adapter
+                        .as_ref()
+                        .map(|a| format!("{} · {}", a.name, choice.backend.clone().unwrap_or_default()))
+                        .unwrap_or_else(|| format!("{} 后端", choice.backend.clone().unwrap_or_default()))
                 } else {
                     "自动".to_string()
                 }
@@ -396,6 +497,9 @@ impl AgentState {
             "gpu_util_pct": live.as_ref().and_then(|g| g.util_pct),
             "gpu_mem_used_mb": live.as_ref().and_then(|g| g.mem_used_mb),
             "compute_backend": backend,
+            "device_choice": self.device_choice(),
+            "device_devices": self.rpc.devices(),
+            "device_applied": self.rpc.last_applied(),
             "cpu_pct": m.cpu_pct,
             "mem_used_mb": m.mem_used_mb,
             "mem_total_mb": m.mem_total_mb,
@@ -444,46 +548,93 @@ impl AgentState {
     }
 }
 
-/// 自动选优监视器（后台）：只在 auto 模式（gpu_device=-1）下工作。
-/// rpc-server 打印 Vulkan 设备列表通常在启动后 1-3 秒；若 device 0 不是
-/// 「专用显存最大的独显」则自动切换并重启（用户手动设置过则尊重选择）。
+/// 设备核对（后台）：rpc-server 启动后等日志枚举设备（通常 1-3 秒），
+/// 校验「固定选择」的环境变量是否已生效；自动模式在多卡时限制到最优卡，
+/// 避免主控把层分到核显。每次启动只重启一次，结果不写回持久化选择。
 pub fn spawn_auto_gpu_pick(state: Arc<AgentState>) {
     tauri::async_runtime::spawn(async move {
-        for _ in 0..40 {
-            // CPU 模式不枚举 GPU（无需选卡）
-            if state.compute_mode() == 1 {
+        // CPU 模式不枚举 GPU（无需选卡）
+        if state.compute_mode() == 1 {
+            return;
+        }
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let devs = state.rpc.devices();
+            if devs.is_empty() {
+                continue;
+            }
+            if state
+                .reconcile_done
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
                 return;
             }
-            if state.gpu_device() >= 0 {
-                return;
-            }
-            let devs = state.rpc.vulkan_devices();
-            if !devs.is_empty() {
-                let best = crate::common::sysinfo::pick_auto_device(&devs);
-                if best != 0 {
-                    let name = devs
-                        .iter()
-                        .find(|(i, _)| *i == best)
-                        .map(|(_, n)| n.clone())
-                        .unwrap_or_default();
-                    state.set_gpu_device(best as i64);
+            let adapters = crate::agent::rpc_runner::agent_adapters();
+            let choice = state.device_choice();
+            let (best, adapter) = if choice.pinned {
+                let r =
+                    crate::common::device::resolve_choice(&choice, &devs, &adapters, 0, None);
+                let Some(d) = r.device else {
                     state.push_ui_log(format!(
-                        "检测到多显卡：已自动选择性能更强的 GPU「{name}」（可手动更改）"
+                        "设备选择暂不可用：{}",
+                        r.note.unwrap_or_default()
                     ));
-                    let port = state.rpc_port_setting();
-                    let _ = state.rpc.stop();
-                    tokio::time::sleep(Duration::from_millis(800)).await;
-                    match state.rpc.ensure_running(port, best as i64, state.compute_mode()) {
-                        Ok(_) => state.push_ui_log("rpc-server 已切换 GPU 重启".into()),
-                        Err(e) => state.push_ui_log(format!("切换 GPU 重启失败：{e}")),
-                    }
-                    state.emit_state();
-                } else {
-                    state.push_ui_log("多显卡检测：Vulkan 设备 0 已是性能优先的选择".into());
+                    return;
+                };
+                let adapter = crate::common::device::match_adapter(&d, &adapters);
+                (d, adapter)
+            } else {
+                let ranked =
+                    crate::common::device::rank_candidates(&devs, &adapters, 0, None);
+                let Some((d, a, _)) = ranked.first() else {
+                    return;
+                };
+                (d.clone(), a.clone())
+            };
+            let already = state
+                .rpc
+                .last_applied()
+                .map(|(b, i)| b == best.backend && i == best.index)
+                .unwrap_or(false);
+            let need_restart = if choice.pinned {
+                !already // 固定选择：确保过滤环境变量已生效
+            } else {
+                devs.len() > 1 // 自动：多卡时限制到最优卡，避免主控分到核显
+            };
+            if !need_restart {
+                if !choice.pinned && devs.len() > 1 {
+                    state.push_ui_log("多显卡检测：已在最优设备上运行".into());
                 }
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            state.push_ui_log(format!(
+                "设备核对：将使用 {} {}（{}）",
+                best.backend,
+                best.name,
+                if choice.pinned {
+                    "固定选择"
+                } else {
+                    "自动择优，可手动更改"
+                }
+            ));
+            let temp = DeviceChoice {
+                backend: Some(best.backend.clone()),
+                adapter,
+                pinned: true,
+                pending_reason: None,
+            };
+            let port = state.rpc_port_setting();
+            let _ = state.rpc.stop();
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            match state
+                .rpc
+                .ensure_running(port, &temp, state.compute_mode())
+            {
+                Ok(_) => state.push_ui_log("rpc-server 已按设备选择重启".into()),
+                Err(e) => state.push_ui_log(format!("按设备选择重启失败：{e}")),
+            }
+            state.emit_state();
+            return;
         }
     });
 }

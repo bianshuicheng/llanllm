@@ -95,6 +95,8 @@ pub fn run() {
             set_agent_rpc_port,
             agent_autostart_set,
             set_agent_gpu_device,
+            set_agent_device,
+            set_agent_device_auto,
             set_agent_compute_mode,
         ])
         .run(tauri::generate_context!())
@@ -142,6 +144,15 @@ pub fn agent_status(state: State<'_, Arc<AgentState>>) -> serde_json::Value {
                     .collect::<Vec<_>>()
             ),
         );
+        obj.insert("device_choice".into(), serde_json::json!(state.device_choice()));
+        obj.insert(
+            "devices".into(),
+            serde_json::json!(state.rpc.devices()),
+        );
+        obj.insert(
+            "device_applied".into(),
+            serde_json::json!(state.rpc.last_applied()),
+        );
     }
     v
 }
@@ -181,7 +192,7 @@ pub fn unpair(state: State<'_, Arc<AgentState>>) -> Result<String, String> {
     Ok("已解除配对".into())
 }
 
-/// 被控端本机设置：计算 GPU 选择（-1 自动 / >=0 Vulkan 设备索引）
+/// 被控端本机设置：计算 GPU 选择（-1 自动 / >=0 Vulkan 设备索引，旧接口）
 #[tauri::command]
 pub fn set_agent_gpu_device(
     state: State<'_, Arc<AgentState>>,
@@ -197,6 +208,48 @@ pub fn set_agent_gpu_device(
             "自动（性能优先）".to_string()
         }
     ))
+}
+
+/// 被控端本机设置：按「后端 + 本次索引」选择（两层映射，优先锁定物理显卡）
+#[tauri::command]
+pub fn set_agent_device(
+    state: State<'_, Arc<AgentState>>,
+    backend: String,
+    index: usize,
+) -> Result<String, String> {
+    let devices = state.rpc.devices();
+    let adapters = crate::agent::rpc_runner::agent_adapters();
+    let Some(d) = devices
+        .iter()
+        .find(|d| d.backend.eq_ignore_ascii_case(&backend) && d.index == index)
+    else {
+        return Err(format!("设备 {backend}{index} 不在当前枚举列表（请重启 rpc-server 后重试）"));
+    };
+    let choice = match crate::common::device::match_adapter(d, &adapters) {
+        Some(a) => crate::common::device::DeviceChoice::pinned_to(a, Some(d.backend.clone())),
+        None => crate::common::device::DeviceChoice {
+            backend: Some(d.backend.clone()),
+            adapter: None,
+            pinned: true,
+            pending_reason: Some(format!(
+                "无法把「{}」关联到物理显卡，只能锁定后端；设备重排后索引可能变化。",
+                d.name
+            )),
+        },
+    };
+    state.set_device_choice(choice.clone())?;
+    state.start_rpc_with_autopick();
+    Ok(format!(
+        "计算设备已固定为 {} {}，rpc-server 已重启",
+        d.backend, d.name
+    ))
+}
+
+#[tauri::command]
+pub fn set_agent_device_auto(state: State<'_, Arc<AgentState>>) -> Result<String, String> {
+    state.set_device_choice(crate::common::device::DeviceChoice::auto())?;
+    state.start_rpc_with_autopick();
+    Ok("计算设备已恢复为自动选择（多卡时自动启用性能更优的独显），rpc-server 已重启".into())
 }
 
 /// 被控端本机设置：计算模式（0 自动 / 1 CPU / 2 GPU）
@@ -218,7 +271,8 @@ pub fn rpc_restart(state: State<'_, Arc<AgentState>>) -> Result<String, String> 
     let port = state.rpc_port_setting();
     state.rpc.stop().ok();
     std::thread::sleep(std::time::Duration::from_millis(500));
-    match state.rpc.ensure_running(port, state.gpu_device(), state.compute_mode()) {
+    let choice = state.device_choice();
+    match state.rpc.ensure_running(port, &choice, state.compute_mode()) {
         Ok(true) => {
             state.push_ui_log(format!("rpc-server 已重启（端口 {port}）"));
             Ok(format!("rpc-server 已重启（端口 {port}）"))

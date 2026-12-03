@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentStatusView,
   BootstrapToken,
-  GpuDeviceOption,
+  DeviceList,
   LlamaStatus,
   MasterInfo,
   ModelRow,
@@ -76,9 +76,17 @@ export const api = {
     invoke<string>("set_agent_gpu_device", { index }),
   setAgentComputeMode: (mode: number) =>
     invoke<string>("set_agent_compute_mode", { mode }),
-  masterGpuDevices: () =>
-    invoke<{ devices: GpuDeviceOption[]; current: number }>("master_gpu_devices"),
+  masterGpuDevices: () => invoke<DeviceList>("master_gpu_devices"),
   setMasterGpuDevice: (index: number) => invoke<string>("set_master_gpu_device", { index }),
+  setMasterGpuChoice: (backend: string, index: number) =>
+    invoke<string>("set_master_gpu_choice", { backend, index }),
+  setMasterGpuAuto: () => invoke<string>("set_master_gpu_auto"),
+  setAutoAdapt: (enabled: boolean) => invoke<string>("set_auto_adapt", { enabled }),
+  setLlamaLocks: (lockCtx: boolean, lockNgl: boolean) =>
+    invoke<string>("set_llama_locks", { lockCtx, lockNgl }),
+  setAgentDevice: (backend: string, index: number) =>
+    invoke<string>("set_agent_device", { backend, index }),
+  setAgentDeviceAuto: () => invoke<string>("set_agent_device_auto"),
 
   // —— HF 下载 ——
   hfListFiles: (repoId: string) =>

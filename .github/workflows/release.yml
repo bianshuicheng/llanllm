@@ -70,7 +70,9 @@ jobs:
           Copy-Item src-tauri/binaries/runtime-master/vc_redist.x64.exe src-tauri/binaries/runtime-agent/
 
           # CUDA 后端：NVIDIA 卡首选 CUDA（比 Vulkan 快）。官方预编译包
-          # ggml-cuda.dll 静态链接 CUDA 13.5 runtime（约 160MB）——用户要求自动识别 N 卡用 CUDA。
+          # ggml-cuda.dll 动态导入 cublas64_13.dll / cublasLt64_13.dll，
+          # 而 cuda-13.5 包里没有这两个（v0.1.14 CUDA 实际静默回退 Vulkan 的根因），
+          # 必须从 cudart 包补齐，否则 NVIDIA 机器上 CUDA 初始化必然失败。
           $cuda_url = "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-win-cuda-13.5-x64.zip"
           Invoke-WebRequest -Uri $cuda_url -OutFile llama-cuda.zip
           Expand-Archive llama-cuda.zip -DestinationPath staging-cuda
@@ -78,12 +80,32 @@ jobs:
           Copy-Item staging-cuda/ggml-cuda.dll src-tauri/binaries/runtime-master/
           Copy-Item staging-cuda/ggml-cuda.dll src-tauri/binaries/runtime-agent/
 
+          $cudart_ok = $false
+          for ($i = 1; $i -le 3 -and -not $cudart_ok; $i++) {
+            try {
+              Invoke-WebRequest -Uri "https://github.com/ggml-org/llama.cpp/releases/download/$tag/cudart-llama-bin-win-cuda-13.5-x64.zip" `
+                -OutFile cudart.zip -TimeoutSec 600
+              $cudart_ok = (Test-Path cudart.zip) -and ((Get-Item cudart.zip).Length -gt 300MB)
+            } catch { Write-Host "cudart download attempt $i failed: $_"; Start-Sleep -Seconds 5 }
+          }
+          if (-not $cudart_ok) { throw "failed to download cudart package after 3 attempts" }
+          Expand-Archive cudart.zip -DestinationPath staging-cudart
+          foreach ($f in "cublas64_13.dll","cublasLt64_13.dll") {
+            if (-not (Test-Path "staging-cudart/$f")) { throw "cudart missing $f" }
+            Copy-Item "staging-cudart/$f" src-tauri/binaries/runtime-master/
+            Copy-Item "staging-cudart/$f" src-tauri/binaries/runtime-agent/
+          }
+
           # 运行时冒烟：版本命令退出码必须为 0（顺带证明 VC DLL 复制后可加载）
           & src-tauri/binaries/runtime-master/llama-server.exe --version
           if ($LASTEXITCODE -ne 0) { throw "llama-server selfcheck failed: $LASTEXITCODE" }
+          # 设备枚举冒烟：CUDA/Vulkan 后端 DLL 的依赖必须能解析（CI 无 GPU，输出 (none) 正常）
+          & src-tauri/binaries/runtime-master/llama-server.exe --list-devices
+          if ($LASTEXITCODE -ne 0) { throw "llama-server --list-devices failed: $LASTEXITCODE" }
           if (-not (Test-Path "src-tauri/binaries/runtime-agent/ggml-vulkan.dll")) { throw "vulkan backend missing in agent runtime" }
           if (-not (Test-Path "src-tauri/binaries/runtime-agent/ggml-cuda.dll")) { throw "CUDA backend missing in agent runtime" }
-          Write-Host "llama.cpp runtime ready ($tag, vulkan+cuda)"
+          if (-not (Test-Path "src-tauri/binaries/runtime-agent/cublasLt64_13.dll")) { throw "cublas missing in agent runtime" }
+          Write-Host "llama.cpp runtime ready ($tag, vulkan+cuda+cublas)"
 
       - name: Install frontend deps
         run: npm ci
@@ -128,13 +150,13 @@ jobs:
           Copy-Item $src.FullName $dst -Force
           $size = (Get-Item $dst).Length
           Write-Host "master installer: $dst = $size bytes"
-          # v0.1.14：内置 CUDA 后端（ggml-cuda.dll ~160MB，静态链接 CUDA runtime），
-          # 让 NVIDIA 卡自动走 CUDA 而非 Vulkan（用户要求）。预算相应上调。
-          # CUDA 后端 160MB 在主控 runtime + 内嵌被控安装包中各一份（被控 N 卡也要 CUDA）
-          # 实测约 370MB——用户明确要求内置 CUDA 支持，接受该体积
-          if ($size -gt 450MB) { throw "master installer over 450MB budget" }
+          # v0.1.15：补齐 CUDA 运行库（cublas64_13 + cublasLt64_13，原始约 555MB /
+          # 压缩约 426MB），NVIDIA 机器才真正能用上 CUDA 后端。
+          # 代价：主控 runtime + 内嵌被控安装包各带一份，安装包显著变大；
+          # 用户明确要求自动 CUDA，接受该体积（REQUIREMENTS #20）。
+          if ($size -gt 1900MB) { throw "master installer over 1900MB budget" }
           $a = Get-ChildItem "src-tauri/target/release/bundle/nsis/LLM被控端_*.exe" | Select-Object -First 1
-          if ($a.Length -gt 300MB) { throw "agent installer over 300MB budget" }
+          if ($a.Length -gt 1000MB) { throw "agent installer over 1000MB budget" }
 
       - name: Release
         uses: softprops/action-gh-release@v2

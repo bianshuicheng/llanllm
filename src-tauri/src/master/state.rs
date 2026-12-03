@@ -84,6 +84,59 @@ impl PinEntry {
     }
 }
 
+/// 一次启动的完整参数（用于自动重试与成功配置复用）
+#[derive(Debug, Clone)]
+pub struct StartParams {
+    pub model_path: String,
+    pub model_name: String,
+    pub model_size: u64,
+    pub ctx_size: u32,
+    pub ngl: i32,
+    pub port: u16,
+    pub rpc_targets: Vec<String>,
+    pub start_nodes: Vec<String>,
+    pub compute_mode: i64,
+    pub mcp_config_path: Option<String>,
+    /// 显式后端设备名（CUDA0 / Vulkan0…；None=交给运行时）
+    pub device_name: Option<String>,
+    pub device_choice: crate::common::device::DeviceChoice,
+    /// 本次请求设备的说明（界面「用户选择」）
+    pub requested: String,
+    /// 实际解析到的物理适配器/后端（成功后记录）
+    pub resolved_adapter: Option<crate::common::device::AdapterId>,
+    pub resolved_backend: Option<String>,
+    /// 允许自动重试与降级（用户可关闭）
+    pub auto_adapt: bool,
+    pub lock_ctx: bool,
+    pub lock_ngl: bool,
+    /// 成功配置复用作用域（模型/上下文/节点/版本）
+    pub scope: String,
+}
+
+/// 同条件成功记录（用于自动模式优先复用）
+#[derive(Debug, Clone)]
+pub struct SuccessRecord {
+    pub backend: String,
+    pub adapter: crate::common::device::AdapterId,
+    pub scope: String,
+}
+
+/// 自动重试状态（每次启动最多 2 次，每次只调整一类设置）
+#[derive(Debug, Clone)]
+pub struct RetryState {
+    pub params: StartParams,
+    pub attempts: u32,
+}
+
+/// 后端证据三态：请求 / 已初始化 / 本次分配
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct BackendEvidence {
+    pub requested: Option<String>,
+    pub initialized: Option<String>,
+    pub assignment: Option<String>,
+    pub note: Option<String>,
+}
+
 /// llama-server 进程
 pub struct LlamaProc {
     pub child: tokio::process::Child,
@@ -98,6 +151,8 @@ pub struct LlamaProc {
     pub rpc_targets: Vec<String>,
     /// 本次参与推理的节点 id 清单（加载进度按本次运行展示）
     pub start_nodes: Vec<String>,
+    /// 本次启动参数（自动重试/成功记录用）
+    pub params: StartParams,
 }
 
 /// 模型加载进度（阶段式：权重分发无逐字节进度，按日志里程碑 + 时间估算）
@@ -129,6 +184,12 @@ pub struct LlamaStatusView {
     pub last_exit_reason: Option<String>,
     /// 当前计算模式：0 自动 / 1 CPU / 2 GPU
     pub compute_mode: i64,
+    /// 后端证据三态
+    pub backend_evidence: BackendEvidence,
+    /// 失败归因（结构卡片）
+    pub failure: Option<crate::common::diag::FailureDiag>,
+    /// 计划历史（原方案→自动调整→最终）
+    pub plan_history: Vec<String>,
 }
 
 pub struct AppState {
@@ -146,6 +207,14 @@ pub struct AppState {
     pub llama_ready: std::sync::atomic::AtomicBool,
     /// 上次 llama-server 退出的中文原因诊断（OOM 等；None=正常/未知）
     pub llama_exit_reason: Mutex<Option<String>>,
+    /// 结构化失败归因（阶段/证据/建议）
+    pub llama_failure: Mutex<Option<crate::common::diag::FailureDiag>>,
+    /// 计划历史（重试调整记录）
+    pub llama_plan_history: Mutex<Vec<String>>,
+    /// 自动重试状态
+    pub llama_retry: Mutex<Option<RetryState>>,
+    /// 同条件成功记录
+    pub last_success: Mutex<Option<SuccessRecord>>,
     pub models_dir_override: Mutex<Option<PathBuf>>,
     pub hf: Arc<crate::master::hf::HfState>,
 }
@@ -172,6 +241,10 @@ impl AppState {
             llama_logs: Mutex::new(Vec::new()),
             llama_ready: std::sync::atomic::AtomicBool::new(false),
             llama_exit_reason: Mutex::new(None),
+            llama_failure: Mutex::new(None),
+            llama_plan_history: Mutex::new(Vec::new()),
+            llama_retry: Mutex::new(None),
+            last_success: Mutex::new(None),
             models_dir_override: Mutex::new(models_dir.map(PathBuf::from)),
             hf: Arc::new(crate::master::hf::HfState::new()),
         }
@@ -253,9 +326,12 @@ impl AppState {
             .get_setting("compute_mode")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
+        let failure = self.llama_failure.lock().unwrap().clone();
+        let plan_history = self.llama_plan_history.lock().unwrap().clone();
         match guard.as_ref() {
             Some(p) => {
                 let progress = Some(Self::progress_from(&logs, ready, p.started_at));
+                let evidence = Self::evidence_from(&logs, Some(&p.params));
                 LlamaStatusView {
                     running: true,
                     port: p.port,
@@ -271,6 +347,9 @@ impl AppState {
                     model_size: Some(p.model_size),
                     last_exit_reason: self.llama_exit_reason.lock().unwrap().clone(),
                     compute_mode,
+                    backend_evidence: evidence,
+                    failure,
+                    plan_history,
                     base_url: format!("http://127.0.0.1:{}", p.port),
                 }
             }
@@ -283,18 +362,67 @@ impl AppState {
                 ctx_size: None,
                 ngl: None,
                 rpc_targets: vec![],
-                logs,
+                logs: logs.clone(),
                 progress: None,
                 chat_ready: false,
                 model_size: None,
                 last_exit_reason: self.llama_exit_reason.lock().unwrap().clone(),
                 compute_mode,
+                backend_evidence: Self::evidence_from(&logs, None),
+                failure,
+                plan_history,
                 base_url: format!(
                     "http://127.0.0.1:{}",
                     crate::common::protocol::LLAMA_PORT_DEFAULT
                 ),
             },
         }
+    }
+
+    /// 后端证据三态：请求 / 已初始化 / 本次分配（来自真实启动日志）
+    pub(crate) fn evidence_from(logs: &[String], params: Option<&StartParams>) -> BackendEvidence {
+        let mut initialized: Option<String> = None;
+        let mut assignment: Option<String> = None;
+        for line in logs {
+            let low = line.to_lowercase();
+            if initialized.is_none() {
+                if low.contains("load_backend: loaded cuda backend") || low.contains("found") && low.contains("cuda devices") {
+                    initialized = Some("CUDA".into());
+                } else if low.contains("load_backend: loaded vulkan backend") || low.contains("ggml_vulkan: found") {
+                    initialized = Some("Vulkan".into());
+                }
+            }
+            if assignment.is_none() && low.contains("assigned to device") {
+                for b in ["cuda", "vulkan"] {
+                    if let Some(pos) = low.find(b) {
+                        let digits: String = low[pos + b.len()..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect();
+                        if !digits.is_empty() {
+                            assignment = Some(format!("{}{}", b.to_uppercase(), digits));
+                        }
+                    }
+                }
+            }
+        }
+        let requested = params.map(|p| p.requested.clone());
+        let note = match (&requested, &initialized, params) {
+            (_, None, Some(p)) if p.device_name.is_some() => Some(
+                "日志中未出现后端初始化证据（可能尚未加载完成，或后端未启用）".into(),
+            ),
+            (Some(_), Some(_), _) => None,
+            _ => None,
+        };
+        let mut note = note;
+        if let (Some(req), Some(init)) = (&requested, &initialized) {
+            if req.to_lowercase().contains(&init.to_lowercase()) == false
+                && (req.contains("CUDA") || req.contains("Vulkan"))
+            {
+                note = Some(format!("请求 {req}，实际初始化 {init}"));
+            }
+        }
+        BackendEvidence { requested, initialized, assignment, note }
     }
 
     /// 从日志里程碑 + 运行时长估算加载进度。

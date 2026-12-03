@@ -156,7 +156,8 @@ async fn try_pair(
         let st = Arc::clone(state);
         tauri::async_runtime::spawn(async move {
             let port = st.rpc_port_setting();
-            match st.rpc.ensure_running(port, st.gpu_device(), st.compute_mode()) {
+            let choice = st.device_choice();
+            match st.rpc.ensure_running(port, &choice, st.compute_mode()) {
                 Ok(true) => st.push_ui_log(format!("rpc-server 已启动（端口 {port}）")),
                 Ok(false) => {}
                 Err(e) => st.push_ui_log(format!("rpc-server 启动失败：{e}")),
@@ -344,7 +345,8 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u16)
                 .unwrap_or_else(|| state.rpc_port_setting());
-            match state.rpc.ensure_running(port, state.gpu_device(), state.compute_mode()) {
+            let choice = state.device_choice();
+            match state.rpc.ensure_running(port, &choice, state.compute_mode()) {
                 Ok(true) => CtlResponse::ok(id, serde_json::json!({"started": true, "port": port})),
                 Ok(false) => CtlResponse::ok(id, serde_json::json!({"started": false, "port": port})),
                 Err(e) => CtlResponse::err(id, 500, e),
@@ -441,7 +443,8 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
             let st = Arc::clone(state);
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                match st.rpc.ensure_running(port, st.gpu_device(), st.compute_mode()) {
+                let choice = st.device_choice();
+                match st.rpc.ensure_running(port, &choice, st.compute_mode()) {
                     Ok(_) => st.push_ui_log(format!(
                         "计算模式已切换为 {}，rpc-server 已重启",
                         crate::common::compute_mode::ComputeMode::from_i64(st.compute_mode()).label()
@@ -452,53 +455,153 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
             });
             CtlResponse::ok(id, serde_json::json!({ "mode": mode }))
         }
-        // —— 计算 GPU 选择（主控可远程控制） ——
-        "gpu.list" => {
-            let devs: Vec<serde_json::Value> = state
-                .rpc
-                .vulkan_devices()
-                .into_iter()
-                .map(|(i, n)| serde_json::json!({"index": i, "name": n}))
-                .collect();
+        // —— 计算设备选择（主控可远程控制；两层映射：物理适配器 + 后端偏好） ——
+        "gpu.list" | "device.list" => {
+            let devices = state.rpc.devices();
+            let adapters = crate::agent::rpc_runner::agent_adapters();
             CtlResponse::ok(id, serde_json::json!({
-                "devices": devs,
+                "devices": devices,
+                "adapters": adapters,
+                "choice": state.device_choice(),
                 "current": state.gpu_device(),
+                "applied": state.rpc.last_applied(),
             }))
         }
-        "gpu.set" => {
-            let idx = req
+        "gpu.set" | "device.set" => {
+            // 新协议：{backend, index}；旧协议：{index}（Vulkan 语义）
+            let backend = req
                 .params
-                .get("index")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(-1);
-            state.set_gpu_device(idx);
-            // 重启 rpc 使选择生效
+                .get("backend")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let index_i64 = req.params.get("index").and_then(|v| v.as_i64());
+            let index = index_i64.and_then(|v| (v >= 0).then_some(v as usize));
+            match (backend, index) {
+                (Some(b), Some(i)) => {
+                    let devices = state.rpc.devices();
+                    let adapters = crate::agent::rpc_runner::agent_adapters();
+                    let Some(d) = devices
+                        .iter()
+                        .find(|d| d.backend.eq_ignore_ascii_case(&b) && d.index == i)
+                    else {
+                        return CtlResponse::err(id, 400, format!("设备 {b}{i} 不在当前枚举列表"));
+                    };
+                    let choice = match crate::common::device::match_adapter(d, &adapters) {
+                        Some(a) => crate::common::device::DeviceChoice::pinned_to(
+                            a,
+                            Some(d.backend.clone()),
+                        ),
+                        None => crate::common::device::DeviceChoice {
+                            backend: Some(d.backend.clone()),
+                            adapter: None,
+                            pinned: true,
+                            pending_reason: Some(format!(
+                                "无法把「{}」关联到物理显卡，只能锁定后端；设备重排后索引可能变化。",
+                                d.name
+                            )),
+                        },
+                    };
+                    if let Err(e) = state.set_device_choice(choice.clone()) {
+                        return CtlResponse::err(id, 500, e);
+                    }
+                    let port = state.rpc_port_setting();
+                    let _ = state.rpc.stop();
+                    let st = Arc::clone(state);
+                    let note = format!("{} {}", d.backend, d.name);
+                    let choice2 = choice.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                        match st.rpc.ensure_running(port, &choice2, st.compute_mode()) {
+                            Ok(_) => st.push_ui_log(format!(
+                                "计算设备已切换为 {note}，rpc-server 已重启"
+                            )),
+                            Err(e) => st.push_ui_log(format!("切换计算设备重启失败：{e}")),
+                        }
+                        st.emit_state();
+                    });
+                    CtlResponse::ok(id, serde_json::json!({"choice": choice}))
+                }
+                (Some(b), None) => {
+                    // 只锁后端（不指定具体设备）
+                    let choice = crate::common::device::DeviceChoice {
+                        backend: Some(b.clone()),
+                        adapter: None,
+                        pinned: true,
+                        pending_reason: Some(
+                            "仅锁定后端，未指定物理显卡；多卡时由运行时选择。".into(),
+                        ),
+                    };
+                    if let Err(e) = state.set_device_choice(choice.clone()) {
+                        return CtlResponse::err(id, 500, e);
+                    }
+                    let port = state.rpc_port_setting();
+                    let _ = state.rpc.stop();
+                    let st = Arc::clone(state);
+                    let choice2 = choice.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                        match st.rpc.ensure_running(port, &choice2, st.compute_mode()) {
+                            Ok(_) => st.push_ui_log(format!("已锁定 {b} 后端，rpc-server 已重启")),
+                            Err(e) => st.push_ui_log(format!("切换后端重启失败：{e}")),
+                        }
+                        st.emit_state();
+                    });
+                    CtlResponse::ok(id, serde_json::json!({"choice": choice}))
+                }
+                (None, _) => {
+                    // 旧协议只有 Vulkan 索引（-1=自动）
+                    let idx = index_i64.unwrap_or(-1);
+                    state.set_gpu_device(idx);
+                    let choice = state.device_choice();
+                    let port = state.rpc_port_setting();
+                    let _ = state.rpc.stop();
+                    let st = Arc::clone(state);
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                        match st.rpc.ensure_running(port, &choice, st.compute_mode()) {
+                            Ok(_) => st.push_ui_log(format!(
+                                "计算 GPU 已切换（{}），rpc-server 已重启",
+                                if idx >= 0 {
+                                    format!("Vulkan#{idx}")
+                                } else {
+                                    "自动".to_string()
+                                }
+                            )),
+                            Err(e) => st.push_ui_log(format!("切换 GPU 重启失败：{e}")),
+                        }
+                        st.emit_state();
+                    });
+                    CtlResponse::ok(id, serde_json::json!({"applied": idx}))
+                }
+                _ => CtlResponse::err(id, 400, "缺少 backend/index"),
+            }
+        }
+        "device.auto" => {
+            let choice = crate::common::device::DeviceChoice::auto();
+            if let Err(e) = state.set_device_choice(choice.clone()) {
+                return CtlResponse::err(id, 500, e);
+            }
             let port = state.rpc_port_setting();
             let _ = state.rpc.stop();
             let st = Arc::clone(state);
+            let choice2 = choice.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                match st.rpc.ensure_running(port, idx, st.compute_mode()) {
-                    Ok(_) => st.push_ui_log(format!(
-                        "计算 GPU 已切换（{}），rpc-server 已重启",
-                        if idx >= 0 {
-                            format!("Vulkan#{idx}")
-                        } else {
-                            "自动".to_string()
-                        }
-                    )),
-                    Err(e) => st.push_ui_log(format!("切换 GPU 重启失败：{e}")),
+                match st.rpc.ensure_running(port, &choice2, st.compute_mode()) {
+                    Ok(_) => st.push_ui_log("计算设备已恢复自动选择，rpc-server 已重启".into()),
+                    Err(e) => st.push_ui_log(format!("恢复自动选择重启失败：{e}")),
                 }
                 st.emit_state();
             });
-            CtlResponse::ok(id, serde_json::json!({"applied": idx}))
+            CtlResponse::ok(id, serde_json::json!({"choice": choice}))
         }
         // —— 被控端更新：主控分块推送安装包（走本加密通道，每块 ≤512KB） ——
         "update.begin" => {
             let Some(size) = req.params.get("size").and_then(|v| v.as_u64()) else {
                 return CtlResponse::err(id, 400, "缺少 size");
             };
-            if size == 0 || size > 512 * 1024 * 1024 {
+            // v0.1.15 安装包含 CUDA cublas，体积可达 ~1GB
+            if size == 0 || size > 1900 * 1024 * 1024 {
                 return CtlResponse::err(id, 400, "安装包大小异常");
             }
             let dir = crate::common::paths::app_dir().join("update");

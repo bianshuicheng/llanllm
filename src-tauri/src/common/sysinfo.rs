@@ -20,6 +20,13 @@ pub struct GpuInfo {
     pub vram_shared_mb: Option<u64>,
     pub vram_total_mb: Option<u64>,
     pub vram_free_mb: Option<u64>,
+    /// DXGI LUID（物理适配器指纹，同一启动内稳定）
+    #[serde(default)]
+    pub luid: Option<String>,
+    #[serde(default)]
+    pub vendor_id: Option<u32>,
+    #[serde(default)]
+    pub device_id: Option<u32>,
 }
 
 impl GpuInfo {
@@ -172,6 +179,8 @@ pub fn dxgi_gpus() -> Vec<GpuInfo> {
         } else {
             "dedicated"
         };
+        // LUID：同一启动内唯一的物理适配器指纹（"high:low" 十六进制）
+        let luid = format!("{:08x}:{:08x}", desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
         out.push(GpuInfo {
             name: Some(name),
             kind: Some(kind.into()),
@@ -179,6 +188,9 @@ pub fn dxgi_gpus() -> Vec<GpuInfo> {
             vram_shared_mb: Some(shared_mb),
             vram_total_mb: Some(if dedicated_mb > 0 { dedicated_mb } else { shared_mb }),
             vram_free_mb: None,
+            luid: Some(luid),
+            vendor_id: Some(vendor),
+            device_id: Some(desc.DeviceId),
         });
     }
     out
@@ -442,6 +454,9 @@ fn gpu_info_cim() -> Option<GpuInfo> {
         vram_shared_mb: None,
         vram_total_mb: mb,
         vram_free_mb: None,
+        luid: None,
+        vendor_id: None,
+        device_id: None,
     })
 }
 

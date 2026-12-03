@@ -100,13 +100,35 @@ async function toggleAutostart(v: boolean) {
   }
 }
 
-async function setGpuDevice(index: number) {
+async function setGpuDevice(value: string) {
   try {
-    ElMessage.success(await api.setAgentGpuDevice(index));
+    if (value === "auto") {
+      ElMessage.success(await api.setAgentDeviceAuto());
+    } else {
+      const [backend, idx] = value.split(":");
+      ElMessage.success(await api.setAgentDevice(backend, Number(idx)));
+    }
     refresh();
   } catch (e) {
     ElMessage.error(String(e));
   }
+}
+
+function currentDeviceValue(): string {
+  const c = st.value?.device_choice;
+  const devs = st.value?.devices || [];
+  if (!c?.pinned || !c.backend) return "auto";
+  const norm = (x: string) => x.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const m = c.adapter
+    ? devs.find(
+        (d) =>
+          d.backend === c.backend &&
+          (norm(d.name).includes(norm(c.adapter!.name)) ||
+            norm(c.adapter!.name).includes(norm(d.name))),
+      )
+    : undefined;
+  const fallback = m || (!c.adapter ? devs.find((d) => d.backend === c.backend) : undefined);
+  return fallback ? `${fallback.backend}:${fallback.index}` : "auto";
 }
 
 async function setComputeMode(mode: number) {
@@ -121,7 +143,7 @@ async function setComputeMode(mode: number) {
 const COMPUTE_MODES = [
   { label: "自动（按硬件能力推荐）", value: 0 },
   { label: "CPU 计算（不用显卡）", value: 1 },
-  { label: "GPU 计算（Vulkan）", value: 2 },
+  { label: "GPU 计算（自动 CUDA/Vulkan）", value: 2 },
 ];
 
 let timer: number | undefined;
@@ -250,21 +272,28 @@ onUnmounted(() => {
         <div style="margin-top: 12px; display: flex; align-items: center; gap: 8px">
           <span class="hint" style="flex-shrink: 0">计算 GPU</span>
           <el-select
-            :model-value="st.gpu_device"
+            :model-value="currentDeviceValue()"
             size="small"
-            style="width: 320px"
-            @change="(v: number) => setGpuDevice(v)"
+            style="width: 340px"
+            @change="(v: string) => setGpuDevice(v)"
           >
-            <el-option label="自动（性能优先，专用显存大的优先）" :value="-1" />
+            <el-option label="自动（专用显存优先，CUDA 优先）" value="auto" />
             <el-option
-              v-for="d in st.gpu_devices || []"
-              :key="d.index"
-              :label="`${d.backend || 'Vulkan'}#${d.index} · ${d.name}`"
-              :value="d.index"
+              v-for="d in st.devices || []"
+              :key="`${d.backend}:${d.index}`"
+              :label="`${d.backend}#${d.index} · ${d.name}${d.vram_mb ? `（${d.vram_mb} MiB）` : ''}`"
+              :value="`${d.backend}:${d.index}`"
             />
           </el-select>
-          <span class="hint">多显卡机器选独显可大幅提速；更改后自动重启 rpc-server</span>
+          <span class="hint">保存物理显卡指纹，重排不串卡；更改后自动重启 rpc-server</span>
         </div>
+        <el-alert
+          v-if="st.device_choice?.pending_reason"
+          type="warning"
+          :closable="false"
+          :title="`设备设置待确认：${st.device_choice.pending_reason}`"
+          style="margin-top: 8px"
+        />
       </el-card>
 
       <el-alert

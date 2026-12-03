@@ -2,7 +2,7 @@
 import { onMounted, onUnmounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api } from "../../api";
-import { fmtBytes, type ModelRow } from "../../types";
+import { fmtBytes, fmtPct, type ModelRow } from "../../types";
 
 const models = ref<ModelRow[]>([]);
 const modelsDir = ref("");
@@ -338,8 +338,20 @@ onUnmounted(() => {
         <el-progress
           :percentage="
             hfProgress.bytes_total > 0
-              ? Math.min(100, Math.round((hfProgress.bytes_done / hfProgress.bytes_total) * 100))
+              ? Math.min(
+                  hfProgress.state === 'done' ? 100 : 99.99,
+                  (hfProgress.bytes_done / hfProgress.bytes_total) * 100,
+                )
               : 0
+          "
+          :format="
+            () =>
+              `${fmtPct(
+                hfProgress.bytes_total > 0
+                  ? (hfProgress.bytes_done / hfProgress.bytes_total) * 100
+                  : null,
+                hfProgress.state === 'done',
+              )}%`
           "
           :status="hfProgress.state === 'failed' ? 'exception' : hfProgress.state === 'done' ? 'success' : undefined"
         />

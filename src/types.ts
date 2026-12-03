@@ -48,6 +48,57 @@ export interface LlamaProgress {
   percent: number;
 }
 
+export interface BackendDevice {
+  backend: string;
+  index: number;
+  name: string;
+  vram_mb: number | null;
+  vram_free_mb: number | null;
+}
+
+export interface AdapterId {
+  name: string;
+  dedicated_mb: number;
+  shared_mb: number;
+  luid: string;
+  vendor_id: number;
+  device_id: number;
+}
+
+export interface DeviceChoice {
+  backend: string | null;
+  adapter: AdapterId | null;
+  pinned: boolean;
+  pending_reason: string | null;
+}
+
+export interface DeviceList {
+  devices: BackendDevice[];
+  adapters?: AdapterId[];
+  choice?: DeviceChoice;
+  current?: number;
+  applied?: [string, number] | null;
+  auto_adapt?: boolean;
+  lock_ctx?: boolean;
+  lock_ngl?: boolean;
+}
+
+export interface FailureDiag {
+  stage: string;
+  kind: string;
+  summary: string;
+  suggestions: string[];
+  evidence: string[];
+  endpoint: string | null;
+}
+
+export interface BackendEvidence {
+  requested: string | null;
+  initialized: string | null;
+  assignment: string | null;
+  note: string | null;
+}
+
 export interface LlamaStatus {
   running: boolean;
   port: number;
@@ -64,6 +115,9 @@ export interface LlamaStatus {
   model_size: number | null;
   last_exit_reason: string | null;
   compute_mode: number;
+  backend_evidence: BackendEvidence;
+  failure: FailureDiag | null;
+  plan_history: string[];
 }
 
 export interface SelfMetrics {
@@ -124,6 +178,9 @@ export interface AgentStatusView {
   autostart: boolean;
   gpu_device: number;
   gpu_devices: GpuDeviceOption[];
+  device_choice?: DeviceChoice;
+  devices?: BackendDevice[];
+  device_applied?: [string, number] | null;
   is_admin: boolean;
   compute_mode: number;
   capability: {
@@ -175,4 +232,12 @@ export function gpuKindLabel(kind: string | null | undefined): string {
   if (kind === "integrated") return "核显（共享内存）";
   if (kind === "dedicated") return "独显";
   return "";
+}
+
+/** 进度百分比统一两位小数：未知显示「等待上报」，未就绪不超过 99.99 */
+export function fmtPct(v: number | null | undefined, ready = false): string {
+  if (v == null || !Number.isFinite(v)) return "等待上报";
+  let p = Math.min(100, Math.max(0, v));
+  if (!ready && p >= 100) p = 99.99;
+  return p.toFixed(2);
 }

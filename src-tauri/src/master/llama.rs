@@ -1,9 +1,9 @@
-//! llama-server 进程管理：拼装 --rpc 参数、启动/停止、日志捕获。
+//! llama-server 进程管理：拼装参数、启动/停止、日志捕获、失败归因、有界自动重试。
 
 use crate::common::paths;
 use crate::common::proc::{base_command, spawn_managed};
 use crate::common::protocol::LLAMA_PORT_DEFAULT;
-use crate::master::state::{AppState, LlamaProc};
+use crate::master::state::{AppState, LlamaProc, StartParams};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,34 +22,20 @@ pub fn push_log(state: &Arc<AppState>, app: &AppHandle, line: String) {
     app.emit("llama-log", line).ok();
 }
 
-/// 启动 llama-server。
-/// - `model_path`：gguf 绝对路径（任意位置）
-/// - `rpc_targets`：在线已配对节点 "ip:50052" 列表
-/// - `start_nodes`：本次参与的节点 id 清单（加载进度按本次运行展示）
-/// - `gpu_device`：-1 自动 / >=0 用 GGML_VK_VISIBLE_DEVICES 锁定本机 Vulkan 设备
-#[allow(clippy::too_many_arguments)]
-pub fn start_llama(
-    app: AppHandle,
-    state: Arc<AppState>,
-    model_path: String,
-    model_name: String,
-    ctx_size: u32,
-    ngl: i32,
-    port: u16,
-    rpc_targets: Vec<String>,
-    start_nodes: Vec<String>,
-    gpu_device: i64,
-    // 计算模式：0 自动 / 1 CPU / 2 GPU
-    compute_mode: i64,
-    // MCP server 配置文件路径（Cursor 兼容 JSON；空=不启用）
-    mcp_config_path: Option<String>,
-    // 显式设备名（CUDA0 / Vulkan0 等；空=按 gpu_device 自动）
-    device_name: Option<String>,
-) -> Result<(), String> {
+/// 启动 llama-server（参数见 StartParams）。
+/// 每次启动重置本轮日志/就绪/失败状态；计划历史保留（自动重试时追加）。
+pub fn start_llama(app: AppHandle, state: Arc<AppState>, params: StartParams) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    // 新一轮启动：清空上次的退出诊断
+    // 作用域随最终参数重建：自动重试改了 ctx/ngl 后，成功记录必须对应当前配置
+    let params = {
+        let mut p = params;
+        p.scope = compute_scope(&p);
+        p
+    };
     *state.llama_exit_reason.lock().unwrap() = None;
+    *state.llama_failure.lock().unwrap() = None;
     state.llama_ready.store(false, Ordering::Relaxed);
+
     let mut guard = state.llama.lock().unwrap();
     if guard.is_some() {
         return Err("推理服务已在运行，请先停止".into());
@@ -61,56 +47,97 @@ pub fn start_llama(
     if !exe.exists() {
         return Err(format!("未找到 llama-server：{}", exe.display()));
     }
-    let mpath = PathBuf::from(&model_path);
-    let md = std::fs::metadata(&mpath)
-        .map_err(|e| format!("模型文件不可用：{}（{e}）。请到「模型管理」重新定位。", model_path))?;
+    let mpath = PathBuf::from(&params.model_path);
+    let md = std::fs::metadata(&mpath).map_err(|e| {
+        format!(
+            "模型文件不可用：{}（{e}）。请到「模型管理」重新定位。",
+            params.model_path
+        )
+    })?;
     if md.is_dir() {
         return Err("所选路径是目录，不是 .gguf 文件".into());
     }
 
-    let mut cmd = base_command(&exe);
-    cmd.arg("-m").arg(&mpath);
-    if !rpc_targets.is_empty() {
-        cmd.arg("--rpc").arg(rpc_targets.join(","));
-    }
-    // 计算模式：CPU = --device none + -ngl 0（纯 CPU 推理）；GPU/auto 正常
-    let mode = crate::common::compute_mode::ComputeMode::from_i64(compute_mode);
-    let effective_ngl = if mode == crate::common::compute_mode::ComputeMode::Cpu {
+    let mode = crate::common::compute_mode::ComputeMode::from_i64(params.compute_mode);
+    // CPU 模式且无远端节点：本机纯 CPU（--device none + ngl 0）。
+    // CPU 模式但有远端节点：只禁用本机 GPU 后端，层仍可卸载到 RPC 节点。
+    let cpu_with_rpc = mode == crate::common::compute_mode::ComputeMode::Cpu
+        && !params.rpc_targets.is_empty();
+    let effective_ngl = if mode == crate::common::compute_mode::ComputeMode::Cpu && !cpu_with_rpc {
         0
     } else {
-        ngl
+        params.ngl
     };
+
+    // 运行前重置本轮日志
+    *state.llama_logs.lock().unwrap() = Vec::new();
+
+    let mut cmd = base_command(&exe);
+    cmd.arg("-m").arg(&mpath);
+    if !params.rpc_targets.is_empty() {
+        cmd.arg("--rpc").arg(params.rpc_targets.join(","));
+    }
     cmd.arg("-ngl").arg(effective_ngl.to_string());
-    if mode == crate::common::compute_mode::ComputeMode::Cpu {
-        cmd.arg("--device").arg("none");
-        // 变量名来自 ggml-backend-reg.cpp：GGML_DISABLE_VULKAN（不是 GGML_VK_DISABLE）
-        cmd.env("GGML_DISABLE_VULKAN", "1");
-    } else {
-        // GPU/auto 模式：若本机有 NVIDIA 卡，屏蔽 Vulkan 让 CUDA 独占
-        let has_nvidia = crate::common::sysinfo::gpu_info()
-            .name
-            .as_deref()
-            .map(|n| n.to_lowercase().contains("nvidia"))
-            .unwrap_or(false);
-        if has_nvidia {
-            cmd.env("GGML_DISABLE_VULKAN", "1");
-            push_log(&state, &app, "[后端] 检测到 NVIDIA GPU，优先 CUDA 后端".into());
-        }
-    }
-    cmd.arg("--ctx-size").arg(ctx_size.to_string());
+    cmd.arg("--ctx-size").arg(params.ctx_size.to_string());
     cmd.arg("--host").arg("0.0.0.0");
-    cmd.arg("--port").arg(port.to_string());
-    if mode != crate::common::compute_mode::ComputeMode::Cpu {
-        if let Some(dev) = &device_name {
-            // 显式设备名（CUDA0 / Vulkan0）：NVIDIA 卡首选 CUDA 后端
-            cmd.arg("--device").arg(dev);
-            push_log(&state, &app, format!("[后端] 使用计算设备 {dev}"));
-        } else if gpu_device >= 0 {
-            cmd.env("GGML_VK_VISIBLE_DEVICES", gpu_device.to_string());
+    cmd.arg("--port").arg(params.port.to_string());
+
+    match mode {
+        crate::common::compute_mode::ComputeMode::Cpu => {
+            // 变量名来自 ggml-backend-reg.cpp：GGML_DISABLE_VULKAN（不是 GGML_VK_DISABLE）
+            cmd.env("GGML_DISABLE_VULKAN", "1");
+            cmd.env("CUDA_VISIBLE_DEVICES", "");
+            if cpu_with_rpc {
+                // 不使用 --device none：否则 RPC 设备也会被排除
+                push_log(
+                    &state,
+                    &app,
+                    "[后端] CPU 计算模式：仅禁用本机 GPU，层可卸载到远端节点".into(),
+                );
+            } else {
+                cmd.arg("--device").arg("none");
+                push_log(&state, &app, "[后端] CPU 计算模式：已禁用 GPU 卸载".into());
+            }
+        }
+        _ => {
+            if let Some(dev) = &params.device_name {
+                // 用环境变量而不是 --device 过滤：--device 会把 RPC 设备一并排除，
+                // 导致分布式推理失效；CUDA_VISIBLE_DEVICES / GGML_VK_VISIBLE_DEVICES
+                // 只影响本机对应后端，RPC 设备仍然可见。
+                let low = dev.to_lowercase();
+                let idx: String = dev
+                    .chars()
+                    .skip_while(|c| !c.is_ascii_digit())
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if low.starts_with("cuda") {
+                    cmd.env("GGML_DISABLE_VULKAN", "1");
+                    if !idx.is_empty() {
+                        cmd.env("CUDA_VISIBLE_DEVICES", &idx);
+                    }
+                    push_log(
+                        &state,
+                        &app,
+                        format!("[后端] 本机锁定 CUDA 设备 {dev}（已禁用 Vulkan，保留 RPC）"),
+                    );
+                } else if low.starts_with("vulkan") {
+                    cmd.env("CUDA_VISIBLE_DEVICES", "");
+                    if !idx.is_empty() {
+                        cmd.env("GGML_VK_VISIBLE_DEVICES", &idx);
+                    }
+                    push_log(
+                        &state,
+                        &app,
+                        format!("[后端] 本机锁定 Vulkan 设备 {dev}（已禁用 CUDA，保留 RPC）"),
+                    );
+                } else {
+                    // SYCL 等其它后端仍用 --device
+                    cmd.arg("--device").arg(dev);
+                }
+            }
         }
     }
-    // MCP：llama.cpp b12318 支持 --mcp-servers-config（Cursor 兼容 JSON，stdio）
-    if let Some(p) = &mcp_config_path {
+    if let Some(p) = &params.mcp_config_path {
         if std::path::Path::new(p).exists() {
             cmd.arg("--mcp-servers-config").arg(p);
         }
@@ -121,23 +148,25 @@ pub fn start_llama(
     let (child, managed) = spawn_managed(cmd)?;
     let started_at = std::time::Instant::now();
 
-    *state.llama_logs.lock().unwrap() = Vec::new();
     push_log(
         &state,
         &app,
         format!(
-            "[启动] llama-server 模型={} rpc=[{}] ctx={} ngl={} port={} size={} GPU={}",
-            model_path,
-            if rpc_targets.is_empty() { "仅本机".to_string() } else { rpc_targets.join(",") },
-            ctx_size,
-            effective_ngl,
-            port,
-            format_bytes(md.len()),
-            if gpu_device >= 0 {
-                format!("Vulkan#{}", gpu_device)
+            "[启动] llama-server 模型={} rpc=[{}] ctx={} ngl={} port={} size={} 设备={}",
+            params.model_path,
+            if params.rpc_targets.is_empty() {
+                "仅本机".to_string()
             } else {
-                "自动".to_string()
-            }
+                params.rpc_targets.join(",")
+            },
+            params.ctx_size,
+            effective_ngl,
+            params.port,
+            format_bytes(md.len()),
+            params
+                .device_name
+                .clone()
+                .unwrap_or_else(|| format!("（{mode:?}）"))
         ),
     );
 
@@ -145,34 +174,86 @@ pub fn start_llama(
         child,
         _managed: managed,
         started_at,
-        model_path: model_path.clone(),
-        model_name,
+        model_path: params.model_path.clone(),
+        model_name: params.model_name.clone(),
         model_size: md.len(),
-        port,
-        ctx_size,
-        ngl,
-        rpc_targets,
-        start_nodes,
+        port: params.port,
+        ctx_size: params.ctx_size,
+        ngl: effective_ngl,
+        rpc_targets: params.rpc_targets.clone(),
+        start_nodes: params.start_nodes.clone(),
+        params: params.clone(),
     };
     *guard = Some(proc);
     drop(guard);
 
-    // 健康探测：/health 通过 → chat_ready=true（前端据此显示「可对话」）
+    // 自动重试状态：仅当外层没有预置时创建（重试路径会保留 attempts）
+    {
+        let mut rs = state.llama_retry.lock().unwrap();
+        if rs.is_none() {
+            *rs = Some(crate::master::state::RetryState {
+                params: params.clone(),
+                attempts: 0,
+            });
+        }
+    }
+
+    // 健康探测：/health 通过 → 可对话；首次就绪时记录同条件成功配置。
+    // 按 started_at 识别「本代」，自动重试后旧探测器自动退出。
     {
         let st = state.clone();
-        let base = format!("http://127.0.0.1:{port}/health");
+        let my_started = started_at;
+        let base = format!("http://127.0.0.1:{}/health", params.port);
         tauri::async_runtime::spawn(async move {
             use std::sync::atomic::Ordering;
             let client = reqwest::Client::new();
             loop {
-                let running = st.llama.lock().unwrap().is_some();
-                if !running {
+                let running = {
+                    let g = st.llama.lock().unwrap();
+                    g.as_ref().map(|p| (p.params.clone(), p.started_at))
+                };
+                let Some((p, started)) = running else {
                     st.llama_ready.store(false, Ordering::Relaxed);
                     break;
+                };
+                if started != my_started {
+                    break; // 已被新一代进程取代
                 }
                 if let Ok(resp) = client.get(&base).send().await {
                     if resp.status().is_success() {
                         st.llama_ready.store(true, Ordering::Relaxed);
+                        // 成功记录用「日志里实际初始化的后端」，而不是请求值
+                        let logs = st.llama_logs.lock().unwrap().clone();
+                        let ev = crate::master::state::AppState::evidence_from(&logs, Some(&p));
+                        let actual_backend = ev.initialized.clone().or(p.resolved_backend.clone());
+                        if let (Some(backend), Some(adapter)) =
+                            (actual_backend, p.resolved_adapter.clone())
+                        {
+                            *st.last_success.lock().unwrap() =
+                                Some(crate::master::state::SuccessRecord {
+                                    backend: backend.clone(),
+                                    adapter,
+                                    scope: p.scope.clone(),
+                                });
+                            st.llama_plan_history.lock().unwrap().push(format!(
+                                "就绪：backend={backend} ctx={} ngl={}（模型 {} / 节点 {}）",
+                                p.ctx_size,
+                                if crate::common::compute_mode::ComputeMode::from_i64(p.compute_mode)
+                                    == crate::common::compute_mode::ComputeMode::Cpu
+                                {
+                                    0
+                                } else {
+                                    p.ngl
+                                },
+                                p.model_name,
+                                if p.start_nodes.is_empty() {
+                                    "仅本机".to_string()
+                                } else {
+                                    format!("{} 台", p.start_nodes.len())
+                                }
+                            ));
+                        }
+                        break;
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -183,87 +264,256 @@ pub fn start_llama(
     // 捕获 stdout/stderr → 日志
     read_pipes(app.clone(), state.clone());
 
-    // 监视进程退出
+    // 监视退出：失败归因 + 有界自动重试（最多 2 次，每次只调整一类设置）
     let app2 = app.clone();
     let state2 = state.clone();
     tauri::async_runtime::spawn(async move {
-        let exit_info = loop {
-            let done: Option<String> = {
+        let (info, stopped_by_user, exited_params) = loop {
+            let done: Option<(String, bool, Option<StartParams>)> = {
                 let mut guard = state2.llama.lock().unwrap();
                 match guard.as_mut() {
                     Some(p) => match p.child.try_wait() {
                         Ok(Some(status)) => {
-                            let mut info = format!("[退出] llama-server 已退出（{status}）");
-                            // 退出原因诊断：显存不足（装驱动后核显/小显存节点
-                            // 参与时的常见失败——层 + KV + 计算缓冲超出设备额度）
-                            let logs = state2.llama_logs.lock().unwrap();
-                            let tail = logs
-                                .iter()
-                                .rev()
-                                .take(300)
-                                .map(|s| s.as_str())
-                                .collect::<Vec<&str>>()
-                                .join("\n");
-                            drop(logs);
-                            let oom = tail.contains("ErrorOutOfDeviceMemory")
-                                || tail.contains("failed to allocate")
-                                || tail.contains("allocation failed")
-                                || tail.contains("allocateMemory");
-                            let reason = if oom {
-                                Some(
-                                    "显存不足（OOM）：参与节点中的核显/小显存设备装不下分到的层与计算缓冲。\
-                                     建议：① 把 GPU 层数从 99 降到 20~30 重试；\
-                                     ② 在「节点管理」停用刚装驱动的核显节点；\
-                                     ③ 减小上下文大小；\
-                                     ④ 主控设置页确认「本机计算 GPU」选的是独显。"
-                                        .to_string(),
-                                )
-                            } else {
-                                None
-                            };
-                            if let Some(r) = &reason {
-                                info = format!("{info} —— {r}");
-                            }
-                            *state2.llama_exit_reason.lock().unwrap() = reason;
+                            let params = p.params.clone();
+                            let info = format!("[退出] llama-server 已退出（{status}）");
                             guard.take();
-                            Some(info)
+                            Some((info, false, Some(params)))
                         }
                         Ok(None) => None,
                         Err(e) => {
+                            let params = p.params.clone();
                             let info = format!("[退出] 等待进程状态失败：{e}");
                             guard.take();
-                            Some(info)
+                            Some((info, false, Some(params)))
                         }
                     },
-                    None => Some("[退出] 进程已被停止".to_string()),
+                    None => Some(("[退出] 进程已被停止".to_string(), true, None)),
                 }
-            }; // guard 在此离开作用域，await 之前释放
-            if let Some(info) = done {
-                break info;
+            }; // 锁在 await 前释放
+            if let Some(v) = done {
+                break v;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
         state2
             .llama_ready
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        push_log(&state2, &app2, exit_info);
+        push_log(&state2, &app2, info);
+
+        if stopped_by_user {
+            return;
+        }
+
+        // 失败归因（真实日志尾部，最多 400 行）
+        let logs: Vec<String> = {
+            let l = state2.llama_logs.lock().unwrap();
+            let tail: Vec<String> = l.iter().rev().take(400).cloned().collect();
+            tail.into_iter().rev().collect()
+        };
+        let integrated = exited_params
+            .as_ref()
+            .and_then(|p| p.resolved_adapter.clone())
+            .map(|a| a.kind() == "integrated")
+            .unwrap_or_else(|| crate::common::sysinfo::gpu_info().is_integrated());
+        let diag = crate::common::diag::classify(&logs, integrated);
+        if let Some(f) = &diag {
+            push_log(
+                &state2,
+                &app2,
+                format!("[归因] {}（阶段：{}）", f.summary, f.stage),
+            );
+            *state2.llama_exit_reason.lock().unwrap() =
+                Some(format!("{} 建议：{}", f.summary, f.suggestions.join("；")));
+        }
+        *state2.llama_failure.lock().unwrap() = diag.clone();
         app2.emit("llama-status", state2.llama_status()).ok();
+
+        let Some(f) = diag else {
+            return;
+        };
+        let retry = state2.llama_retry.lock().unwrap().clone();
+        let Some(r) = retry else {
+            return;
+        };
+        if !r.params.auto_adapt {
+            push_log(
+                &state2,
+                &app2,
+                "[自动调整] 已关闭：保留当前方案，等待手动处理".into(),
+            );
+            return;
+        }
+        if r.attempts >= 2 {
+            push_log(
+                &state2,
+                &app2,
+                "[自动调整] 本次启动已达到重试上限（2 次），停止自动尝试".into(),
+            );
+            return;
+        }
+        let Some((next, change)) = plan_retry(&r.params, &f, r.attempts) else {
+            push_log(
+                &state2,
+                &app2,
+                "[自动调整] 没有可自动调整的参数（已锁定或无调整空间）".into(),
+            );
+            return;
+        };
+        push_log(
+            &state2,
+            &app2,
+            format!(
+                "[自动调整] 第 {}/2 次：{} —— {}",
+                r.attempts + 1,
+                change,
+                f.summary
+            ),
+        );
+        state2.llama_plan_history.lock().unwrap().push(format!(
+            "自动调整 {}/2：{}（原因：{}）",
+            r.attempts + 1,
+            change,
+            f.summary
+        ));
+        // 回收：旧进程已 take 并 Drop（Job 关闭→整树退出），等端口释放后再重启
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        // 等待期间用户可能点了「停止」：取消本次自动重试
+        if state2.llama_retry.lock().unwrap().is_none() {
+            push_log(&state2, &app2, "[自动调整] 已被用户取消".into());
+            return;
+        }
+        let mut nr = r.clone();
+        nr.params = next.clone();
+        nr.attempts += 1;
+        *state2.llama_retry.lock().unwrap() = Some(nr);
+        if let Err(e) = start_llama(app2.clone(), state2.clone(), next) {
+            push_log(&state2, &app2, format!("[自动调整] 重启失败：{e}"));
+            *state2.llama_retry.lock().unwrap() = None;
+            app2.emit("llama-status", state2.llama_status()).ok();
+        }
     });
 
     app.emit("llama-status", state.llama_status()).ok();
     Ok(())
 }
 
+/// 成功配置作用域：模型 + 大小（量化）+ 上下文 + 层数 + 节点 + 运行时版本。
+/// 不含本次运行索引，避免设备重排导致记录失效；设备匹配由 SuccessRecord 的
+/// backend/adapter 在 rank_candidates 中完成。
+pub fn compute_scope(p: &StartParams) -> String {
+    let cpu_pure = crate::common::compute_mode::ComputeMode::from_i64(p.compute_mode)
+        == crate::common::compute_mode::ComputeMode::Cpu
+        && p.rpc_targets.is_empty();
+    format!(
+        "{}|{}|ctx{}|ngl{}|nodes{}|ver{}",
+        p.model_path,
+        p.model_size,
+        p.ctx_size,
+        if cpu_pure { 0 } else { p.ngl },
+        p.rpc_targets.join(","),
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// 计算一次自动重试：返回（新参数，中文变更说明）。
+/// 规则（规格）：每次只调整一类设置；用户锁定/显式指定的项不覆盖；
+/// 单次失败不永久拉黑，下一次启动仍从用户原方案开始。
+pub fn plan_retry(
+    params: &StartParams,
+    failure: &crate::common::diag::FailureDiag,
+    attempt: u32,
+) -> Option<(StartParams, String)> {
+    if attempt >= 2 {
+        return None;
+    }
+    let mut next = params.clone();
+
+    let lower_ngl = |p: &mut StartParams| -> Option<String> {
+        if p.lock_ngl || p.ngl <= 0 {
+            return None;
+        }
+        let old = p.ngl;
+        let v = (old / 2).max(1).min(old - 1);
+        p.ngl = v;
+        Some(format!("GPU 层数 {old} → {v}"))
+    };
+    let lower_ctx = |p: &mut StartParams| -> Option<String> {
+        if p.lock_ctx || p.ctx_size <= 2048 {
+            return None;
+        }
+        let old = p.ctx_size;
+        let v = (old / 2).max(2048).min(old - 1);
+        p.ctx_size = v;
+        Some(format!("上下文 {old} → {v}"))
+    };
+
+    match failure.stage.as_str() {
+        "backend_init" => {
+            if params.device_choice.pinned {
+                return None;
+            }
+            if next.device_name.take().is_some() {
+                next.resolved_backend = None;
+                next.resolved_adapter = None;
+                Some((next, "取消设备锁定，改由运行时按可用后端选择".into()))
+            } else {
+                None
+            }
+        }
+        // 模型损坏/节点失联/未知：自动改参数无意义，交给人处理
+        "model_invalid" | "node_lost" | "unknown" => None,
+        "kv_cache" => {
+            // KV 缓存过大：优先降上下文
+            if attempt == 0 {
+                if let Some(c) = lower_ctx(&mut next) {
+                    return Some((next, c));
+                }
+                lower_ngl(&mut next).map(|c| (next, c))
+            } else {
+                if let Some(c) = lower_ngl(&mut next) {
+                    return Some((next, c));
+                }
+                lower_ctx(&mut next).map(|c| (next, c))
+            }
+        }
+        // 权重/计算缓冲/预热/远端节点显存：优先降层数，再降上下文
+        _ => {
+            if attempt == 0 {
+                if let Some(c) = lower_ngl(&mut next) {
+                    return Some((next, c));
+                }
+                lower_ctx(&mut next).map(|c| (next, c))
+            } else {
+                if let Some(c) = lower_ctx(&mut next) {
+                    return Some((next, c));
+                }
+                lower_ngl(&mut next).map(|c| (next, c))
+            }
+        }
+    }
+}
+
 pub fn stop_llama(state: &Arc<AppState>) -> Result<(), String> {
     use std::sync::atomic::Ordering;
+    *state.llama_retry.lock().unwrap() = None; // 用户主动停止：取消待执行的自动重试
     state.llama_ready.store(false, Ordering::Relaxed);
     *state.llama_exit_reason.lock().unwrap() = None; // 主动停止不是错误
     let mut guard = state.llama.lock().unwrap();
-    if let Some(p) = guard.as_mut() {
-        p.child.start_kill().map_err(|e| format!("停止失败: {e}"))?;
+    if let Some(mut p) = guard.take() {
+        p.child
+            .start_kill()
+            .map_err(|e| format!("停止失败: {e}"))?;
+        // 等待退出（最多 5 秒），确保端口释放后再允许重启
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match p.child.try_wait() {
+                Ok(Some(_)) => break,
+                _ => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        // ManagedChild 随 p 释放 → Job 句柄关闭 → 整树终止
     }
-    // ManagedChild 随 take() 释放 → Job 句柄关闭 → 整树终止
-    guard.take();
+
     Ok(())
 }
 
@@ -283,31 +533,18 @@ fn read_pipes(app: AppHandle, state: Arc<AppState>) {
         tauri::async_runtime::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
             let mut lines = BufReader::new(out).lines();
-            loop {
-                match lines.next_line().await {
-                    Ok(Some(l)) => {
-                        let line = format!("[stdout] {l}");
-                        push_log(&st, &app, line);
-                    }
-                    _ => break,
-                }
+            while let Ok(Some(l)) = lines.next_line().await {
+                push_log(&st, &app, format!("[stdout] {l}"));
             }
         });
     }
     if let Some(err) = stderr {
-        let app = app.clone();
         let st = state.clone();
         tauri::async_runtime::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
             let mut lines = BufReader::new(err).lines();
-            loop {
-                match lines.next_line().await {
-                    Ok(Some(l)) => {
-                        let line = format!("[llama] {l}");
-                        push_log(&st, &app, line);
-                    }
-                    _ => break,
-                }
+            while let Ok(Some(l)) = lines.next_line().await {
+                push_log(&st, &app, format!("[llama] {l}"));
             }
         });
     }
@@ -326,4 +563,122 @@ pub fn format_bytes(n: u64) -> String {
 /// 默认端口给 UI 展示用
 pub fn default_port() -> u16 {
     LLAMA_PORT_DEFAULT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::device::DeviceChoice;
+    use crate::common::diag::FailureDiag;
+
+    fn base_params() -> StartParams {
+        StartParams {
+            model_path: "m.gguf".into(),
+            model_name: "m".into(),
+            model_size: 1,
+            ctx_size: 8192,
+            ngl: 99,
+            port: 8080,
+            rpc_targets: vec![],
+            start_nodes: vec![],
+            compute_mode: 0,
+            mcp_config_path: None,
+            device_name: Some("CUDA0".into()),
+            device_choice: DeviceChoice {
+                backend: Some("cuda".into()),
+                adapter: None,
+                pinned: false,
+                pending_reason: None,
+            },
+            requested: "自动".into(),
+            resolved_adapter: None,
+            resolved_backend: Some("cuda".into()),
+            auto_adapt: true,
+            lock_ctx: false,
+            lock_ngl: false,
+            scope: "m|c8192|n0".into(),
+        }
+    }
+
+    fn failure(stage: &str) -> FailureDiag {
+        FailureDiag {
+            stage: stage.into(),
+            kind: "device".into(),
+            summary: "test".into(),
+            suggestions: vec![],
+            evidence: vec![],
+            endpoint: None,
+        }
+    }
+
+    #[test]
+    fn retry_is_bounded_to_two_attempts() {
+        let p = base_params();
+        assert!(plan_retry(&p, &failure("weight_load"), 2).is_none());
+    }
+
+    #[test]
+    fn weight_load_lowers_ngl_then_ctx() {
+        let p = base_params();
+        let (a1, c1) = plan_retry(&p, &failure("weight_load"), 0).expect("第一次");
+        assert_eq!(a1.ngl, 49);
+        assert_eq!(a1.ctx_size, 8192, "第一次只改一类");
+        assert!(c1.contains("层数"));
+        let (a2, c2) = plan_retry(&a1, &failure("weight_load"), 1).expect("第二次");
+        assert_eq!(a2.ctx_size, 4096);
+        assert_eq!(a2.ngl, 49, "第二次只改上下文");
+        assert!(c2.contains("上下文"));
+    }
+
+    #[test]
+    fn kv_cache_lowers_ctx_first() {
+        let p = base_params();
+        let (a, c) = plan_retry(&p, &failure("kv_cache"), 0).expect("应调整");
+        assert_eq!(a.ctx_size, 4096);
+        assert_eq!(a.ngl, 99);
+        assert!(c.contains("上下文"));
+    }
+
+    #[test]
+    fn locks_prevent_changes() {
+        let mut p = base_params();
+        p.lock_ngl = true;
+        p.lock_ctx = true;
+        assert!(plan_retry(&p, &failure("compute_buffer"), 0).is_none());
+    }
+
+    #[test]
+    fn backend_init_unpins_device_once() {
+        let p = base_params();
+        let (a, c) = plan_retry(&p, &failure("backend_init"), 0).expect("应取消锁定");
+        assert!(a.device_name.is_none());
+        assert!(c.contains("取消设备锁定"));
+        assert!(plan_retry(&a, &failure("backend_init"), 1).is_none());
+    }
+
+    #[test]
+    fn pinned_backend_is_never_overridden() {
+        let mut p = base_params();
+        p.device_choice.pinned = true;
+        assert!(plan_retry(&p, &failure("backend_init"), 0).is_none());
+    }
+
+    #[test]
+    fn node_lost_and_model_invalid_not_auto_retried() {
+        let p = base_params();
+        assert!(plan_retry(&p, &failure("node_lost"), 0).is_none());
+        assert!(plan_retry(&p, &failure("model_invalid"), 0).is_none());
+    }
+
+    #[test]
+    fn cpu_mode_adjusts_ctx_not_ngl() {
+        let mut p = base_params();
+        p.compute_mode = 1; // CPU
+        p.ngl = 0;
+        p.device_name = None;
+        let (a, c) = plan_retry(&p, &failure("compute_buffer"), 0).expect("应调整");
+        assert_eq!(a.ngl, 0);
+        assert_eq!(a.ctx_size, 4096);
+        assert!(c.contains("上下文"));
+    }
 }

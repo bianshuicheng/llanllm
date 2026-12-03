@@ -136,6 +136,10 @@ pub fn run() {
             autostart_set,
             push_agent_update,
             set_master_gpu_device,
+            set_master_gpu_choice,
+            set_master_gpu_auto,
+            set_auto_adapt,
+            set_llama_locks,
             master_gpu_devices,
             set_compute_mode,
             get_mcp_config,
@@ -406,15 +410,15 @@ pub fn open_dir(path: String) -> Result<(), String> {
     Ok(())
 }
 
-// ———————— 本机计算 GPU 选择 ————————
+// ———————— 本机计算设备选择（两层映射） ————————
 
-/// llama-server --list-devices 解析（Vulkan 设备列表，含索引）。
-/// 输出行形如 "  Vulkan0: NVIDIA GeForce RTX ... (vram: ...)"；
+/// `llama-server --list-devices` 解析（CUDA/Vulkan/SYCL/CPU）。
 /// 带结果缓存（60s TTL），避免设置页轮询时反复枚举。
-fn llama_devices() -> Vec<(usize, String, String)> {
+fn llama_devices() -> Vec<crate::common::device::BackendDevice> {
+    use crate::common::device::BackendDevice;
     use std::sync::Mutex as StdMutex;
     use std::time::Instant;
-    static CACHE: StdMutex<Option<(Instant, Vec<(usize, String, String)>)>> = StdMutex::new(None);
+    static CACHE: StdMutex<Option<(Instant, Vec<BackendDevice>)>> = StdMutex::new(None);
     if let Ok(guard) = CACHE.lock() {
         if let Some((t, v)) = guard.as_ref() {
             if t.elapsed().as_secs() < 60 {
@@ -422,7 +426,7 @@ fn llama_devices() -> Vec<(usize, String, String)> {
             }
         }
     }
-    let mut devs: Vec<(usize, String, String)> = Vec::new(); // (index, name, backend)
+    let mut devs: Vec<BackendDevice> = Vec::new();
     if let Some(dir) = paths::runtime_dir() {
         let exe = dir.join("llama-server.exe");
         if exe.exists() {
@@ -435,53 +439,11 @@ fn llama_devices() -> Vec<(usize, String, String)> {
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
             if let Ok(out) = cmd.output() {
-                if out.status.success() {
-                    let mut fallback_idx = 0usize;
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        let l = line.to_lowercase();
-                        // 多后端：CUDA / Vulkan / SYCL / CPU 都识别
-                        let backend = if l.contains("cuda") {
-                            "CUDA"
-                        } else if l.contains("vulkan") {
-                            "Vulkan"
-                        } else if l.contains("sycl") {
-                            "SYCL"
-                        } else if l.contains("cpu") {
-                            "CPU"
-                        } else {
-                            continue;
-                        };
-                        // 优先取引号内名称（llama.cpp 某些版本带引号）
-                        let name = if let Some(a) = line.find('"') {
-                            line[a + 1..].split('"').next().unwrap_or("").trim().to_string()
-                        } else if let Some(pos) = l.find(": ") {
-                            line[pos + 2..]
-                                .split(" (")
-                                .next()
-                                .unwrap_or("")
-                                .trim()
-                                .to_string()
-                        } else {
-                            continue;
-                        };
-                        // 索引：<Backend>N → N；否则按出现顺序
-                        let idx = l
-                            .split(backend.to_lowercase().as_str())
-                            .nth(1)
-                            .and_then(|r| {
-                                r.chars()
-                                    .take_while(|c| c.is_ascii_digit())
-                                    .collect::<String>()
-                                    .parse::<usize>()
-                                    .ok()
-                            })
-                            .unwrap_or(fallback_idx);
-                        if !name.is_empty() && !devs.iter().any(|(i, _, _)| *i == idx) {
-                            devs.push((idx, name, backend.to_string()));
-                            fallback_idx = devs.len();
-                        }
-                    }
-                }
+                // b12318 部分后端把设备列表写到 stderr，合并解析
+                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                text.push('\n');
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+                devs = crate::common::device::parse_list_devices(&text);
             }
         }
     }
@@ -491,40 +453,196 @@ fn llama_devices() -> Vec<(usize, String, String)> {
     devs
 }
 
-/// 当前本机计算 GPU 设置：-1 自动 / >=0 Vulkan 设备索引
-fn master_gpu_device(state: &Arc<AppState>) -> i64 {
-    state
+/// 物理适配器（DXGI，过滤远程控制类虚拟显示驱动），用于把运行时设备
+/// 关联回真实显卡并持久化选择。
+fn master_adapters() -> Vec<crate::common::device::AdapterId> {
+    let gpus: Vec<_> = crate::common::sysinfo::dxgi_gpus()
+        .into_iter()
+        .filter(|g| {
+            g.name
+                .as_deref()
+                .map(|n| {
+                    let n = n.to_lowercase();
+                    ![
+                        "mirage",
+                        "virtual",
+                        "indirect",
+                        "displaylink",
+                        "todesk",
+                        "sunlogin",
+                        "anydesk",
+                        "teamviewer",
+                        "remote",
+                    ]
+                    .iter()
+                    .any(|p| n.contains(p))
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    crate::common::resources::unique_adapters(gpus)
+}
+
+fn persist_gpu_choice(
+    state: &Arc<AppState>,
+    choice: &crate::common::device::DeviceChoice,
+) -> Result<(), String> {
+    let json = serde_json::to_string(choice).map_err(|e| e.to_string())?;
+    state.db.set_setting("device_choice_json", &json)?;
+    // 清掉旧整数配置，避免下次又被当成待迁移
+    state.db.set_setting("gpu_device_index", "-1")?;
+    Ok(())
+}
+
+/// 读取持久化选择。旧版只有 `gpu_device_index`（Vulkan 索引）：
+/// 仅在能唯一确定物理显卡时迁移，否则返回「待确认」（不落盘）。
+fn master_gpu_choice(
+    state: &Arc<AppState>,
+    devices: &[crate::common::device::BackendDevice],
+    adapters: &[crate::common::device::AdapterId],
+) -> crate::common::device::DeviceChoice {
+    if let Some(json) = state.db.get_setting("device_choice_json") {
+        if let Ok(c) = serde_json::from_str::<crate::common::device::DeviceChoice>(&json) {
+            return c;
+        }
+    }
+    let legacy = state
         .db
         .get_setting("gpu_device_index")
         .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(-1)
+        .unwrap_or(-1);
+    crate::common::device::migrate_legacy_index(legacy, devices, adapters)
 }
 
+fn auto_adapt_enabled(state: &Arc<AppState>) -> bool {
+    state
+        .db
+        .get_setting("auto_adapt")
+        .map(|s| s != "false")
+        .unwrap_or(true)
+}
+
+fn llama_lock_flags(state: &Arc<AppState>) -> (bool, bool) {
+    let lock_ctx = state
+        .db
+        .get_setting("lock_ctx")
+        .map(|s| s == "true")
+        .unwrap_or(false);
+    let lock_ngl = state
+        .db
+        .get_setting("lock_ngl")
+        .map(|s| s == "true")
+        .unwrap_or(false);
+    (lock_ctx, lock_ngl)
+}
+
+#[tauri::command]
+pub fn set_master_gpu_choice(
+    state: State<'_, Arc<AppState>>,
+    backend: String,
+    index: usize,
+) -> Result<String, String> {
+    let devices = llama_devices();
+    let adapters = master_adapters();
+    let Some(dev) = devices
+        .iter()
+        .find(|d| d.backend.eq_ignore_ascii_case(&backend) && d.index == index)
+    else {
+        return Err(format!(
+            "设备 {backend}{index} 不在当前枚举列表中（请刷新设备列表后重试）"
+        ));
+    };
+    let choice = match crate::common::device::match_adapter(dev, &adapters) {
+        Some(adapter) => {
+            crate::common::device::DeviceChoice::pinned_to(adapter, Some(dev.backend.clone()))
+        }
+        None => crate::common::device::DeviceChoice {
+            backend: Some(dev.backend.clone()),
+            adapter: None,
+            pinned: true,
+            pending_reason: Some(format!(
+                "无法把「{}」关联到物理显卡（名称/显存不匹配），只能锁定后端；设备重排后索引可能变化。",
+                dev.name
+            )),
+        },
+    };
+    persist_gpu_choice(state.inner(), &choice)?;
+    Ok(format!(
+        "本机计算设备已固定为 {} {}；下次启动推理服务时生效",
+        dev.backend, dev.name
+    ))
+}
+
+#[tauri::command]
+pub fn set_master_gpu_auto(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    persist_gpu_choice(state.inner(), &crate::common::device::DeviceChoice::auto())?;
+    Ok("本机计算设备已设为「自动（按显存与成功记录择优）」；下次启动推理服务时生效".into())
+}
+
+/// 旧版按整数索引选择（Vulkan 语义）的兼容入口。
 #[tauri::command]
 pub fn set_master_gpu_device(
     state: State<'_, Arc<AppState>>,
     index: i64,
 ) -> Result<String, String> {
-    state.db.set_setting("gpu_device_index", &index.to_string())?;
+    if index < 0 {
+        return set_master_gpu_auto(state);
+    }
+    let devices = llama_devices();
+    let d = devices
+        .iter()
+        .find(|d| d.backend == "Vulkan" && d.index == index as usize)
+        .or_else(|| devices.iter().find(|d| d.index == index as usize));
+    match d {
+        Some(d) => set_master_gpu_choice(state, d.backend.clone(), d.index),
+        None => Err(format!("未找到设备索引 {index}（请刷新设备列表）")),
+    }
+}
+
+#[tauri::command]
+pub fn set_auto_adapt(state: State<'_, Arc<AppState>>, enabled: bool) -> Result<String, String> {
+    state
+        .db
+        .set_setting("auto_adapt", if enabled { "true" } else { "false" })?;
+    Ok(if enabled {
+        "已开启自动适配：失败时会自动降低层数/上下文重试（每次启动最多 2 次）".into()
+    } else {
+        "已关闭自动适配：失败后保留现场，等待手动调整".to_string()
+    })
+}
+
+#[tauri::command]
+pub fn set_llama_locks(
+    state: State<'_, Arc<AppState>>,
+    lock_ctx: bool,
+    lock_ngl: bool,
+) -> Result<String, String> {
+    state
+        .db
+        .set_setting("lock_ctx", if lock_ctx { "true" } else { "false" })?;
+    state
+        .db
+        .set_setting("lock_ngl", if lock_ngl { "true" } else { "false" })?;
     Ok(format!(
-        "本机计算 GPU 已设置为 {}；下次启动推理服务时生效",
-        if index >= 0 {
-            format!("Vulkan 设备 #{index}")
-        } else {
-            "自动（性能优先）".to_string()
-        }
+        "高级参数锁定：上下文={}，GPU 层数={}",
+        if lock_ctx { "锁定" } else { "允许自动调整" },
+        if lock_ngl { "锁定" } else { "允许自动调整" }
     ))
 }
 
 #[tauri::command]
 pub fn master_gpu_devices(state: State<'_, Arc<AppState>>) -> serde_json::Value {
-    let _ = state;
+    let devices = llama_devices();
+    let adapters = master_adapters();
+    let choice = master_gpu_choice(state.inner(), &devices, &adapters);
+    let (lock_ctx, lock_ngl) = llama_lock_flags(state.inner());
     serde_json::json!({
-        "devices": llama_devices()
-            .into_iter()
-            .map(|(i, n, b)| serde_json::json!({"index": i, "name": n, "backend": b}))
-            .collect::<Vec<_>>(),
-        "current": master_gpu_device(state.inner()),
+        "adapters": adapters,
+        "devices": devices,
+        "choice": choice,
+        "auto_adapt": auto_adapt_enabled(state.inner()),
+        "lock_ctx": lock_ctx,
+        "lock_ngl": lock_ngl,
     })
 }
 
@@ -630,29 +748,6 @@ pub async fn llama_start(
     let targets: Vec<String> = collected.iter().map(|(_, t)| t.clone()).collect();
     let start_nodes: Vec<String> = collected.iter().map(|(id, _)| id.clone()).collect();
 
-    // 本机 GPU：手动选择优先；自动模式按「后端优先 + 专用显存」选优
-    // NVIDIA 卡优先走 CUDA（官方预编译 ggml-cuda.dll，比 Vulkan 快）
-    let gpu_dev_raw = master_gpu_device(state.inner());
-    let devs = llama_devices();
-    let auto_dev = devs.iter().find(|(_, _, b)| b == "CUDA").cloned()
-        .or_else(|| devs.iter().find(|(_, _, b)| b == "Vulkan").cloned());
-    let (gpu_device, device_name) = if gpu_dev_raw >= 0 {
-        // 手动选择：在设备列表里按索引找对应后端
-        let picked = devs.iter().find(|(i, _, _)| *i == gpu_dev_raw as usize).cloned();
-        let dn = picked.as_ref().map(|(i, _, b)| format!("{b}{i}"));
-        (gpu_dev_raw, dn)
-    } else if let Some((idx, name, backend)) = auto_dev {
-        let dn = format!("{backend}{idx}");
-        app.emit(
-            "llama-log",
-            format!("[自动] 选定 {backend} 设备 {idx}（{name}）{}",
-                if backend == "CUDA" { "——NVIDIA 卡首选 CUDA 后端" } else { "" }),
-        ).ok();
-        (idx as i64, Some(dn))
-    } else {
-        (-1, None)
-    };
-
     // 计算模式：参数优先 → DB 设置 → 自动
     let mode = compute_mode
         .or_else(|| {
@@ -662,25 +757,153 @@ pub async fn llama_start(
                 .and_then(|s| s.parse::<i64>().ok())
         })
         .unwrap_or(0);
+    let cpu_mode =
+        crate::common::compute_mode::ComputeMode::from_i64(mode)
+            == crate::common::compute_mode::ComputeMode::Cpu;
+    // CPU 模式且无远端节点才是纯本机 CPU；有节点时层可卸载到 RPC
+    let effective_ngl = if cpu_mode && targets.is_empty() { 0 } else { ngl };
+
+    // 本机设备：两层映射（物理适配器 + 后端偏好）。自动模式按显存/成功记录择优。
+    let devs = llama_devices();
+    let adapters = master_adapters();
+    let choice = master_gpu_choice(state.inner(), &devs, &adapters);
+    let meta = crate::common::gguf::read_meta(std::path::Path::new(&model.path));
+    let est = crate::common::resources::estimate(meta.as_ref(), model.size, ctx_size);
+    // 选卡只按「权重」筛选：KV/计算缓冲可在加载阶段再降，不能因为它们
+    // 把独显误判为放不下而退回核显。有远端节点时本机只分担部分权重。
+    let local_need = if targets.is_empty() {
+        est.weights_mb
+    } else {
+        (est.weights_mb / (targets.len() as u64 + 1)).max(512)
+    };
+    // 成功记录只在同作用域内复用（模型/大小=量化、上下文、节点、运行时版本）
+    let scope = {
+        let probe = state::StartParams {
+            model_path: model.path.clone(),
+            model_name: model.name.clone(),
+            model_size: model.size,
+            ctx_size,
+            ngl,
+            port,
+            rpc_targets: targets.clone(),
+            start_nodes: start_nodes.clone(),
+            compute_mode: mode,
+            mcp_config_path: None,
+            device_name: None,
+            device_choice: choice.clone(),
+            requested: String::new(),
+            resolved_adapter: None,
+            resolved_backend: None,
+            auto_adapt: true,
+            lock_ctx: false,
+            lock_ngl: false,
+            scope: String::new(),
+        };
+        llama::compute_scope(&probe)
+    };
+    let last_success = {
+        let ls = state.last_success.lock().unwrap().clone();
+        ls.filter(|s| s.scope == scope)
+            .map(|s| (s.backend, s.adapter))
+    };
+    let last_pair = last_success.as_ref().map(|(b, a)| (b.as_str(), a));
+    let resolution = crate::common::device::resolve_choice(
+        &choice,
+        &devs,
+        &adapters,
+        local_need,
+        last_pair,
+    );
+    let device_name = if cpu_mode {
+        None
+    } else {
+        resolution.device.as_ref().map(|d| d.arg())
+    };
+    let requested_label = if cpu_mode {
+        "CPU 计算模式（不启用 GPU）".to_string()
+    } else {
+        resolution.requested.clone()
+    };
+    if !cpu_mode {
+        if let Some(d) = &resolution.device {
+            app.emit(
+                "llama-log",
+                format!(
+                    "[设备] {} → 本次使用 {} {}（{}权重约 {} MiB，含 KV/计算缓冲约 {} MiB）{}",
+                    resolution.requested,
+                    d.backend,
+                    d.name,
+                    if est.approximate { "粗估" } else { "按 GGUF 元数据，" },
+                    local_need,
+                    est.total_gpu_mb,
+                    resolution
+                        .note
+                        .as_deref()
+                        .map(|n| format!("；{n}"))
+                        .unwrap_or_default()
+                ),
+            )
+            .ok();
+        } else if let Some(n) = &resolution.note {
+            app.emit(
+                "llama-log",
+                format!("[设备] {}（{n}）", resolution.requested),
+            )
+            .ok();
+        }
+    }
 
     // MCP server 配置（Cursor 兼容 JSON 文件；设置页管理路径）
     let mcp_path = state.db.get_setting("mcp_config_path").filter(|s| !s.is_empty());
+    let (lock_ctx, lock_ngl) = llama_lock_flags(state.inner());
+    let auto_adapt = auto_adapt_enabled(state.inner());
 
-    llama::start_llama(
-        app,
-        state.inner().clone(),
-        model.path.clone(),
-        model.name.clone(),
+    // 用户手动启动：清空上一轮计划历史/失败卡片/重试计数
+    *state.llama_retry.lock().unwrap() = None;
+    *state.llama_failure.lock().unwrap() = None;
+    {
+        let mut hist = state.llama_plan_history.lock().unwrap();
+        hist.clear();
+        hist.push(format!(
+            "原方案：设备={} ctx={} ngl={} 节点={} 自动调整={}",
+            requested_label,
+            ctx_size,
+            effective_ngl,
+            if targets.is_empty() {
+                "仅本机".to_string()
+            } else {
+                targets.join(",")
+            },
+            if auto_adapt { "开" } else { "关" }
+        ));
+    }
+
+    let params = state::StartParams {
+        model_path: model.path.clone(),
+        model_name: model.name.clone(),
+        model_size: model.size,
         ctx_size,
         ngl,
         port,
-        targets,
+        rpc_targets: targets,
         start_nodes,
-        gpu_device,
-        mode,
-        mcp_path,
+        compute_mode: mode,
+        mcp_config_path: mcp_path,
         device_name,
-    )?;
+        device_choice: choice,
+        requested: requested_label,
+        resolved_adapter: if cpu_mode { None } else { resolution.adapter.clone() },
+        resolved_backend: if cpu_mode {
+            None
+        } else {
+            resolution.device.as_ref().map(|d| d.backend.clone())
+        },
+        auto_adapt,
+        lock_ctx,
+        lock_ngl,
+        scope,
+    };
+    llama::start_llama(app, state.inner().clone(), params)?;
     Ok(state.llama_status())
 }
 

@@ -242,3 +242,54 @@
    主控 `--list-devices` 同时解析 CUDA/Vulkan/SYCL/CPU 设备并在 auto 模式优先选 `CUDA0` ✅
 3. CPU 模式环境变量修正为 `GGML_DISABLE_VULKAN`（此前误写 GGML_VK_DISABLE）✅
 4. 体积预算因 CUDA 后端上调至 280MB/260MB（用户明确要求 CUDA 支持）✅
+
+### 追加 #20（2026-12-03，选卡 / 错误归因 / 进度格式 / 自动恢复 三阶段改造）
+
+> 原文：在现有 llanllm 仓库中实际修改主控、被控端和相关界面，补上回归测试，并提交可验证的结果；
+> 优先完成选卡、错误归因、进度格式三个可独立验收的改动，再交付自动调参和性能择优。
+> 支持边界：仅家庭/办公局域网；800MB~30GB 单 GGUF；llama.cpp 预编译运行时；Windows x64；
+> 不要求自编译运行时，不保证非 NVIDIA/AMD/Intel 的加速后端。
+
+**采纳情况（v0.1.15，开发线从 562ceec 继续）：**
+
+1. **两层设备映射（device.rs）**
+   - 物理层 `AdapterId`：名称 + 专用/共享显存 + LUID + 厂商/设备号（DXGI）
+   - 后端层 `BackendDevice`：backend + 本次索引 + 名称 + 显存（`--list-devices` / rpc 日志）
+   - 持久化只存「物理适配器 + 后端偏好」，索引不当作身份；重排/同名双卡按显存区分
+   - 旧整数配置：仅唯一物理显卡匹配时迁移；多卡/缺失时返回待确认，不静默猜测
+   - 主控 `--device CUDA0/Vulkan0` + 禁用另一后端；CPU 用 `--device none` + 禁两个后端
+   - 被控按选择设置 `CUDA_VISIBLE_DEVICES` / `GGML_VK_VISIBLE_DEVICES` / `GGML_DISABLE_VULKAN`
+   - 被控过滤后的日志索引会重排：额外缓存一次未过滤枚举用于解析，避免串卡 ✅
+
+2. **失败归因（diag.rs）**
+   - 阶段：backend_init / weight_load / kv_cache / compute_buffer / warmup /
+     node_lost / model_invalid / unknown
+   - 资源类型：device / shared（核显共享预算）/ system（提交）/ node_device（RPC 端点）
+   - 节点失联不误判 OOM；远端分配失败提取 `endpoint: ip:port`
+   - 卡片字段：哪台电脑 → 哪张卡/后端 → 哪阶段 → 证据行 → 可执行动作 → 下一步 ✅
+
+3. **进度格式（progress.rs + 前端 fmtPct）**
+   - 两位小数；None/NaN/Infinity → 「等待上报」
+   - 未就绪上限 99.99%；/health 通过后才允许 100.00%
+   - 模型下载、总加载进度、每节点进度统一使用同一规则 ✅
+
+4. **自动配置与有界恢复**
+   - 资源快照：系统可用/总内存、物理适配器；提交余量当前版本未采集（界面显示未上报）
+   - GGUF 元数据估算权重/KV/计算缓冲（缺元数据时按文件大小粗估并标注）
+   - 每次启动最多 2 次自动重试，每次只调整一类：先层数后上下文；KV 失败先降上下文
+   - backend_init 且未锁定设备 → 取消设备锁定；锁定/无空间时不调整
+   - 重试前回收旧进程/日志/端口；计划历史记录原方案/变更/最终配置
+   - 单次失败不永久拉黑；成功配置按 模型+大小(量化)+上下文+节点+运行时版本 限定复用 ✅
+
+5. **性能择优**
+   - 自动候选排序：资源足够 > 专用显存 > CUDA 优先 > 索引稳定
+   - 同条件成功记录优先复用；用户显式锁定后不再自动改写 ✅
+
+**运行时修复（v0.1.14 的 CUDA 实际不可用）：**
+- `ggml-cuda.dll` 动态导入 `cublas64_13.dll` / `cublasLt64_13.dll`（并非静态链接 CUDA runtime）；
+- 这两个 DLL 只在 cudart 包中，CI 已补齐到主控与被控运行时；
+- 代价：安装包显著增大（cublasLt 原始约 499MB、压缩约 375MB），
+  主控 + 内嵌被控安装包各一份 → 体积预算上调为 1900MB / 1000MB；
+  用户明确要求 NVIDIA 自动 CUDA，接受该体积。
+
+**验证标注见 `VERIFICATION.md`（真实硬件 / 日志回放 / 待验证）。**

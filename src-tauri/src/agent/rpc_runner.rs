@@ -1,5 +1,11 @@
 //! ggml-rpc-server 进程看护：启动、崩溃自动拉起、停止、状态。
+//!
+//! 设备选择采用两层映射：持久化「物理适配器 + 后端偏好」（DeviceChoice），
+//! 每次启动时再解析成本次枚举的后端索引（CUDA_VISIBLE_DEVICES /
+//! GGML_VK_VISIBLE_DEVICES）。过滤后的日志索引会重排，因此额外缓存
+//! 一次未过滤的完整设备列表用于解析，绝不把本次索引当作持久身份。
 
+use crate::common::device::{AdapterId, BackendDevice, DeviceChoice};
 use crate::common::paths;
 use crate::common::proc::{base_command, spawn_managed};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
@@ -24,8 +30,13 @@ pub struct RpcRunner {
     inner: Mutex<RpcInner>,
     port: AtomicU16,
     stopping: AtomicBool,
-    /// 最近一次启动使用的 GPU 选择（看护崩溃重启时沿用）
-    last_gpu_device: AtomicI64,
+    /// 最近一次启动使用的选择（看护崩溃重启时沿用）
+    last_choice: Mutex<DeviceChoice>,
+    last_mode: AtomicI64,
+    /// 最近一次实际应用的过滤（backend, 原始索引）；None = 未过滤
+    last_applied: Mutex<Option<(String, usize)>>,
+    /// 未过滤时的完整设备枚举（用于把物理适配器解析成运行时索引）
+    full_devices: Mutex<Vec<BackendDevice>>,
     logs: Mutex<Vec<String>>,
 }
 
@@ -38,13 +49,20 @@ impl RpcRunner {
             inner: Mutex::new(RpcInner::default()),
             port: AtomicU16::new(crate::common::protocol::RPC_PORT_DEFAULT),
             stopping: AtomicBool::new(false),
-            last_gpu_device: AtomicI64::new(-1),
+            last_choice: Mutex::new(DeviceChoice::auto()),
+            last_mode: AtomicI64::new(0),
+            last_applied: Mutex::new(None),
+            full_devices: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
         }
     }
 
     pub fn port(&self) -> u16 {
         self.port.load(Ordering::Relaxed)
+    }
+
+    pub fn last_applied(&self) -> Option<(String, usize)> {
+        self.last_applied.lock().unwrap().clone()
     }
 
     fn push_log(&self, line: String) {
@@ -65,47 +83,50 @@ impl RpcRunner {
         }
     }
 
-    /// 解析 rpc-server 日志里的完整 Vulkan 设备列表（含原始索引）。
-    /// 设备行形如 "ggml_vulkan: 0 = Intel(R) UHD Graphics 630 (Intel Corporation) | ..."
-    /// —— 这是设置「计算 GPU」下拉与 GGML_VK_VISIBLE_DEVICES 的依据。
-    pub fn vulkan_devices(&self) -> Vec<(usize, String)> {
+    /// 从 rpc-server 日志解析本次枚举的全部后端设备（Vulkan + CUDA）。
+    /// 若存在未过滤的完整枚举缓存，优先返回它（索引才是物理索引）。
+    pub fn devices(&self) -> Vec<BackendDevice> {
         let logs = self.logs.lock().unwrap().clone();
-        let mut out: Vec<(usize, String)> = Vec::new();
-        for line in &logs {
-            let l = line.to_lowercase();
-            if !l.contains("ggml_vulkan") {
-                continue;
-            }
-            // "0 = Intel(R) ..."：冒号后的 "0 = " 是 Vulkan 原始索引
-            for marker in [": 0 = ", ": 1 = ", ": 2 = ", ": 3 = "] {
-                if let Some(pos) = line.to_lowercase().find(marker) {
-                    let rest = &line[pos + marker.len()..];
-                    let name = rest.split(" (").next().unwrap_or("").trim().to_string();
-                    let idx: usize = marker
-                        .trim_start_matches(": ")
-                        .trim_end_matches(" = ")
-                        .parse()
-                        .unwrap_or(usize::MAX);
-                    if !name.is_empty()
-                        && idx != usize::MAX
-                        && !out.iter().any(|(i, _)| *i == idx)
-                    {
-                        out.push((idx, name));
-                    }
-                }
+        let mut cur = crate::common::device::parse_vulkan_log_devices(&logs);
+        for d in crate::common::device::parse_cuda_log_devices(&logs) {
+            if !cur
+                .iter()
+                .any(|x| x.backend == d.backend && x.index == d.index)
+            {
+                cur.push(d);
             }
         }
-        out.sort_by_key(|(i, _)| *i);
-        out
+        cur.sort_by(|a, b| (a.backend.clone(), a.index).cmp(&(b.backend.clone(), b.index)));
+
+        let filtered = self.last_applied.lock().unwrap().is_some();
+        if !filtered && !cur.is_empty() {
+            *self.full_devices.lock().unwrap() = cur.clone();
+        }
+        let full = self.full_devices.lock().unwrap().clone();
+        if full.is_empty() {
+            cur
+        } else {
+            full
+        }
     }
 
-    /// 解析 rpc-server 日志，判定**实际计算后端**（Vulkan 设备名 或 CPU）。
-    /// rpc-server 启动时输出：
-    ///   load_backend: loaded Vulkan backend from ...\ggml-vulkan.dll   ← DLL 在
-    ///   ggml_vulkan: Found 1 Vulkan devices:                            ← ICD/驱动在
-    ///   ggml_vulkan: 0 = Intel(R) Iris(R) Xe Graphics (Intel...) | ...
-    /// 没有 "Found" 行 = 没有可用 Vulkan 设备（通常缺显卡驱动）→ 已回退 CPU。
+    /// 兼容旧接口：Vulkan 设备 (index, name)。
+    pub fn vulkan_devices(&self) -> Vec<(usize, String)> {
+        self.devices()
+            .into_iter()
+            .filter(|d| d.backend == "Vulkan")
+            .map(|d| (d.index, d.name))
+            .collect()
+    }
+
+    /// 实际计算后端摘要（CUDA / Vulkan / CPU）。
     pub fn backend_summary(&self) -> Option<String> {
+        let cuda = crate::common::device::parse_cuda_log_devices(
+            &self.logs.lock().unwrap().clone(),
+        );
+        if let Some(d) = cuda.first() {
+            return Some(format!("CUDA: {}", d.name));
+        }
         let devs = self.vulkan_devices();
         if let Some((_, name)) = devs.first() {
             return Some(format!("Vulkan: {name}"));
@@ -114,28 +135,26 @@ impl RpcRunner {
         if logs.is_empty() {
             return None;
         }
-        let vk_dll_loaded = logs
-            .iter()
-            .any(|l| l.to_lowercase().contains("load_backend: loaded vulkan backend"));
-        if vk_dll_loaded {
+        let low = logs.join("\n").to_lowercase();
+        let vk_dll_loaded = low.contains("load_backend: loaded vulkan backend");
+        let cuda_dll_loaded = low.contains("load_backend: loaded cuda backend");
+        if cuda_dll_loaded {
+            Some("CPU — CUDA DLL 在但初始化失败（检查驱动或 cublas 运行库，详见诊断）".into())
+        } else if vk_dll_loaded {
             Some("CPU — Vulkan DLL 在但初始化失败（装显卡驱动后重启可启用核显，详见诊断）".into())
-        } else if logs
-            .iter()
-            .any(|l| l.to_lowercase().contains("loaded cpu backend"))
-        {
-            Some("CPU — 未检测到 Vulkan 设备（装显卡驱动后重启可启用核显，详见诊断）".into())
+        } else if low.contains("loaded cpu backend") {
+            Some("CPU — 未检测到可用 GPU 设备（装显卡驱动后重启可启用核显，详见诊断）".into())
         } else {
             None
         }
     }
 
     /// 启动（若已运行则直接返回 Ok(false)）。
-    /// `gpu_device`：-1 = 自动，>=0 = Vulkan 设备索引。
-    /// `mode`：0 自动 / 1 CPU（只加载 CPU 后端）/ 2 GPU（Vulkan）。
+    /// `choice`：持久化的物理适配器 + 后端偏好；`mode`：0 自动 / 1 CPU / 2 GPU。
     pub fn ensure_running(
         self: &Arc<Self>,
         port: u16,
-        gpu_device: i64,
+        choice: &DeviceChoice,
         mode: i64,
     ) -> Result<bool, String> {
         {
@@ -148,6 +167,8 @@ impl RpcRunner {
         }
         self.stopping.store(false, Ordering::Relaxed);
         self.port.store(port, Ordering::Relaxed);
+        *self.last_choice.lock().unwrap() = choice.clone();
+        self.last_mode.store(mode, Ordering::Relaxed);
 
         let exe = paths::runtime_dir()
             .ok_or("未找到 llama.cpp 运行时（runtime/ggml-rpc-server.exe）")?
@@ -158,39 +179,92 @@ impl RpcRunner {
 
         let mut cmd = base_command(&exe);
         cmd.arg("-H").arg("0.0.0.0").arg("-p").arg(port.to_string()).arg("-c");
+
+        // —— 设备/后端选择（环境变量） ——
         let cmode = crate::common::compute_mode::ComputeMode::from_i64(mode);
+        let mut applied: Option<(String, usize)> = None;
         if cmode == crate::common::compute_mode::ComputeMode::Cpu {
-            // 仅加载 CPU 后端：屏蔽 Vulkan；CUDA DLL 在无 N 卡时 score=0 自动跳过
+            // 仅 CPU：屏蔽两个 GPU 后端
             cmd.env("GGML_DISABLE_VULKAN", "1");
-            self.last_gpu_device.store(-1, Ordering::Relaxed);
+            cmd.env("CUDA_VISIBLE_DEVICES", "");
+            self.push_log("[后端] CPU 计算模式：已禁用 Vulkan/CUDA".into());
         } else {
-            // NVIDIA 机器优先 CUDA：屏蔽 Vulkan 后端，让 CUDA 独占。
-            // CUDA DLL 静态链接 runtime，score>0 时自动注册；无 N 卡时 score=0 自动跳过。
-            let has_nvidia = crate::common::sysinfo::gpu_info()
-                .name
-                .as_deref()
-                .map(|n| n.to_lowercase().contains("nvidia"))
-                .unwrap_or(false);
-            if has_nvidia {
-                cmd.env("GGML_DISABLE_VULKAN", "1");
-                self.push_log("[后端] 检测到 NVIDIA GPU，优先 CUDA 后端（已禁用 Vulkan）".into());
-                self.last_gpu_device.store(-1, Ordering::Relaxed);
-            } else if gpu_device >= 0 {
-                cmd.env("GGML_VK_VISIBLE_DEVICES", gpu_device.to_string());
-                self.last_gpu_device.store(gpu_device, Ordering::Relaxed);
-            } else {
-                self.last_gpu_device.store(-1, Ordering::Relaxed);
+            let devices = self.devices();
+            let adapters = agent_adapters();
+            let resolved = crate::common::device::resolve_choice(
+                choice,
+                &devices,
+                &adapters,
+                0,
+                None,
+            );
+            let picked = resolved.device.clone();
+            match choice.backend.as_deref() {
+                Some("CUDA") => {
+                    cmd.env("GGML_DISABLE_VULKAN", "1");
+                    if let Some(d) = &picked {
+                        cmd.env("CUDA_VISIBLE_DEVICES", d.index.to_string());
+                        applied = Some(("CUDA".into(), d.index));
+                    }
+                    self.push_log(
+                        match &picked {
+                            Some(d) => format!(
+                                "[设备] 固定 CUDA 后端 · {}（本次索引 {}，已禁用 Vulkan）",
+                                d.name, d.index
+                            ),
+                            None => "[设备] 固定 CUDA 后端（当前未枚举到设备，等待驱动就绪）".into(),
+                        },
+                    );
+                }
+                Some("Vulkan") => {
+                    cmd.env("CUDA_VISIBLE_DEVICES", "");
+                    if let Some(d) = &picked {
+                        cmd.env("GGML_VK_VISIBLE_DEVICES", d.index.to_string());
+                        applied = Some(("Vulkan".into(), d.index));
+                    }
+                    self.push_log(
+                        match &picked {
+                            Some(d) => format!(
+                                "[设备] 固定 Vulkan 后端 · {}（本次索引 {}，已禁用 CUDA）",
+                                d.name, d.index
+                            ),
+                            None => "[设备] 固定 Vulkan 后端（当前未枚举到设备）".into(),
+                        },
+                    );
+                }
+                Some("CPU") => {
+                    cmd.env("GGML_DISABLE_VULKAN", "1");
+                    cmd.env("CUDA_VISIBLE_DEVICES", "");
+                    self.push_log("[设备] 已固定 CPU 后端".into());
+                }
+                _ => {
+                    // 自动：NVIDIA 优先 CUDA（cublas 运行库修复后可用），否则交给运行时
+                    let has_nvidia = crate::common::sysinfo::gpu_info()
+                        .name
+                        .as_deref()
+                        .map(|n| n.to_lowercase().contains("nvidia"))
+                        .unwrap_or(false);
+                    if has_nvidia {
+                        cmd.env("GGML_DISABLE_VULKAN", "1");
+                        self.push_log(
+                            "[后端] 检测到 NVIDIA GPU，自动模式优先 CUDA（已禁用 Vulkan）".into(),
+                        );
+                    }
+                }
+            }
+            if let Some(n) = &resolved.note {
+                self.push_log(format!("[设备] {n}"));
             }
         }
+        *self.last_applied.lock().unwrap() = applied;
+
         cmd.env("LLAMA_CACHE", paths::cache_dir());
         cmd.current_dir(exe.parent().unwrap_or(std::path::Path::new(".")));
 
         let (child, managed) = spawn_managed(cmd)?;
-        self.last_gpu_device.store(gpu_device, Ordering::Relaxed);
-        let dev_note = if gpu_device >= 0 {
-            format!("GPU=Vulkan#{}", gpu_device)
-        } else {
-            "GPU=自动".to_string()
+        let dev_note = match &*self.last_applied.lock().unwrap() {
+            Some((b, i)) => format!("backend={b} index={i}"),
+            None => "backend=自动".to_string(),
         };
         self.push_log(format!(
             "[启动] ggml-rpc-server -H 0.0.0.0 -p {port} -c {dev_note} pid={}",
@@ -282,11 +356,10 @@ impl RpcRunner {
                 match restart {
                     Some(port) => {
                         tokio::time::sleep(Duration::from_secs(3)).await;
-                        // 看护重启沿用崩溃前的 GPU 选择（0 沿用：由调用方状态决定）——
-                        // 看护任务持有不到 state，auto 修正器/用户手动设置已把结果
-                        // 写回 DB；这里用 last_gpu_device 记录的值。
-                        let dev = this.last_gpu_device.load(Ordering::Relaxed);
-                        if let Err(e) = this.ensure_running(port, dev, 0) {
+                        // 沿用崩溃前的选择
+                        let choice = this.last_choice.lock().unwrap().clone();
+                        let mode = this.last_mode.load(Ordering::Relaxed);
+                        if let Err(e) = this.ensure_running(port, &choice, mode) {
                             this.push_log(format!("[看护] 重启失败：{e}"));
                             break;
                         }
@@ -318,6 +391,35 @@ impl RpcRunner {
             None => (false, None, 0, self.port()),
         }
     }
+}
+
+/// 物理适配器（DXGI，过滤虚拟显示驱动），用于把后端设备关联回真实显卡。
+pub fn agent_adapters() -> Vec<AdapterId> {
+    let gpus: Vec<_> = crate::common::sysinfo::dxgi_gpus()
+        .into_iter()
+        .filter(|g| {
+            g.name
+                .as_deref()
+                .map(|n| {
+                    let n = n.to_lowercase();
+                    ![
+                        "mirage",
+                        "virtual",
+                        "indirect",
+                        "displaylink",
+                        "todesk",
+                        "sunlogin",
+                        "anydesk",
+                        "teamviewer",
+                        "remote",
+                    ]
+                    .iter()
+                    .any(|p| n.contains(p))
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    crate::common::resources::unique_adapters(gpus)
 }
 
 async fn read_lines(out: tokio::process::ChildStdout, runner: &RpcRunner) {

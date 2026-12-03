@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Prepare minimal llama.cpp runtime (compile-time resources)
+        shell: pwsh
+        run: |
+          $tag = "b12318"
+          $url = "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-bin-win-vulkan-x64.zip"
+          Invoke-WebRequest -Uri $url -OutFile llama.zip
+          Expand-Archive llama.zip -DestinationPath staging
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries/runtime-master, src-tauri/binaries/runtime-agent | Out-Null
+          $master = "llama-server.exe","llama-server-impl.dll","llama-common.dll","llama.dll","mtmd.dll","ggml-base.dll","ggml.dll","ggml-rpc.dll","ggml-vulkan.dll","libomp.dll","LICENSE-LLVM-OpenMP"
+          $agent  = "ggml-rpc-server.exe","ggml-rpc.dll","ggml-base.dll","ggml.dll","ggml-vulkan.dll","libomp.dll","LICENSE-LLVM-OpenMP"
+          foreach ($f in $master) { Copy-Item "staging/$f" "src-tauri/binaries/runtime-master/" }
+          foreach ($f in $agent)  { Copy-Item "staging/$f" "src-tauri/binaries/runtime-agent/" }
+          Copy-Item staging/ggml-cpu-*.dll src-tauri/binaries/runtime-master/
+          Copy-Item staging/ggml-cpu-*.dll src-tauri/binaries/runtime-agent/
+          foreach ($d in "runtime-master","runtime-agent") {
+            foreach ($dll in "vcruntime140.dll","vcruntime140_1.dll","msvcp140.dll") {
+              Copy-Item "C:\Windows\System32\$dll" "src-tauri/binaries/$d/"
+            }
+          }
+
+      - name: Install frontend deps
+        run: npm ci
+
+      - name: Frontend build
+        run: npm run build:web
+
+      - name: Rust tests (master)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --features master
+
+      - name: Rust tests (agent)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --features agent

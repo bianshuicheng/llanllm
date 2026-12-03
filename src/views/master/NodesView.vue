@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, listenEvent } from "../../api";
 import { fmtBps, gpuKindLabel } from "../../types";
-import type { BootstrapToken, NodeView, PinInfo } from "../../types";
+import type { BackendDevice, BootstrapToken, DeviceChoice, NodeView, PinInfo } from "../../types";
 
 const nodes = ref<NodeView[]>([]);
 const loading = ref(false);
@@ -104,7 +104,12 @@ async function rpcCtl(node: NodeView | null, method: "rpc.start" | "rpc.stop") {
 }
 
 // 节点详情：远程设置计算 GPU（主控下发，被控存设置并重启 rpc）
-const detailGpu = ref<{ devices: { index: number; name: string }[]; current: number } | null>(null);
+const detailGpu = ref<{
+  devices: BackendDevice[];
+  choice?: DeviceChoice;
+  current: number;
+  applied?: [string, number] | null;
+} | null>(null);
 const detailGpuLoading = ref(false);
 
 async function allowFirewall() {
@@ -332,16 +337,18 @@ async function revokeToken(t: BootstrapToken) {
 // —— 显卡状态判定（评审 #1：不能用 contains("Vulkan")——"Vulkan DLL 在但
 // 初始化失败 → CPU" 的文案也含 Vulkan 字样，会被误标绿。结构化前缀判定） ——
 function backendOk(b: string | null | undefined): boolean {
-  return !!b && b.startsWith("Vulkan: ");
+  return !!b && (b.startsWith("Vulkan: ") || b.startsWith("CUDA: "));
 }
 
 async function loadDetailGpu(n: NodeView) {
   detailGpu.value = null;
   detailGpuLoading.value = true;
   try {
-    detailGpu.value = (await api.nodeRequest(n.id, "gpu.list", {})) as {
-      devices: { index: number; name: string }[];
+    detailGpu.value = (await api.nodeRequest(n.id, "device.list", {})) as {
+      devices: BackendDevice[];
+      choice?: DeviceChoice;
       current: number;
+      applied?: [string, number] | null;
     };
   } catch {
     detailGpu.value = null;
@@ -350,18 +357,40 @@ async function loadDetailGpu(n: NodeView) {
   }
 }
 
-async function setDetailGpu(index: number) {
+async function setDetailGpu(value: string) {
   if (!detail.value) return;
   try {
-    await api.nodeRequest(detail.value.id, "gpu.set", { index });
-    ElMessage.success(
-      index >= 0
-        ? `已切换设备 #${index}，rpc-server 正在重启`
-        : "已切换为自动选择，rpc-server 正在重启",
-    );
+    if (value === "auto") {
+      await api.nodeRequest(detail.value.id, "device.auto", {});
+      ElMessage.success("已切换为自动选择，rpc-server 正在重启");
+    } else {
+      const [backend, idx] = value.split(":");
+      await api.nodeRequest(detail.value.id, "device.set", {
+        backend,
+        index: Number(idx),
+      });
+      ElMessage.success(`已切换至 ${backend}#${idx}，rpc-server 正在重启`);
+    }
   } catch (e) {
     ElMessage.error(String(e));
   }
+}
+
+function currentDetailDevice(): string {
+  const c = detailGpu.value?.choice;
+  const devs = detailGpu.value?.devices || [];
+  if (!c?.pinned || !c.backend) return "auto";
+  const norm = (x: string) => x.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const m = c.adapter
+    ? devs.find(
+        (d) =>
+          d.backend === c.backend &&
+          (norm(d.name).includes(norm(c.adapter!.name)) ||
+            norm(c.adapter!.name).includes(norm(d.name))),
+      )
+    : undefined;
+  const fallback = m || (!c.adapter ? devs.find((d) => d.backend === c.backend) : undefined);
+  return fallback ? `${fallback.backend}:${fallback.index}` : "auto";
 }
 
 // —— 诊断结论摘要（评审 #10：先给原因与下一步，原始 JSON 可展开） ——
@@ -666,22 +695,31 @@ function gpuMemText(n: NodeView): string {
         <span class="hint" style="flex-shrink: 0">计算 GPU</span>
         <el-select
           v-loading="detailGpuLoading"
-          :model-value="detailGpu?.current ?? -1"
+          :model-value="currentDetailDevice()"
           size="small"
-          style="width: 300px"
+          style="width: 340px"
           placeholder="等待 rpc 日志枚举设备…"
-          @change="(v: number) => setDetailGpu(v)"
+          @change="(v: string) => setDetailGpu(v)"
         >
-          <el-option label="自动（性能优先，专用显存大的优先）" :value="-1" />
+          <el-option label="自动（专用显存优先，CUDA 优先）" value="auto" />
           <el-option
             v-for="d in detailGpu?.devices || []"
-            :key="d.index"
-            :label="`${d.backend || 'Vulkan'}#${d.index} · ${d.name}`"
-            :value="d.index"
+            :key="`${d.backend}:${d.index}`"
+            :label="`${d.backend}#${d.index} · ${d.name}${d.vram_mb ? `（${d.vram_mb} MiB）` : ''}`"
+            :value="`${d.backend}:${d.index}`"
           />
         </el-select>
-        <span class="hint">多显卡机器选独显；被控端会自动重启 rpc-server</span>
+        <span class="hint">
+          保存物理显卡指纹，重排不串卡；被控端会自动重启 rpc-server
+        </span>
       </div>
+      <el-alert
+        v-if="detailGpu?.choice?.pending_reason"
+        type="warning"
+        :closable="false"
+        :title="`设备设置待确认：${detailGpu.choice.pending_reason}`"
+        style="margin-top: 8px"
+      />
       <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap">
         <el-button
           size="small"

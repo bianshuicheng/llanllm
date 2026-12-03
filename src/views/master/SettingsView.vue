@@ -2,6 +2,7 @@
 import { onMounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api } from "../../api";
+import type { DeviceList } from "../../types";
 
 const info = ref<{
   master_id: string;
@@ -14,7 +15,7 @@ const info = ref<{
 const dark = ref(false);
 const hfMirror = ref("https://huggingface.co");
 const autostart = ref(false);
-const gpuSel = ref<{ devices: { index: number; name: string }[]; current: number } | null>(null);
+const gpuSel = ref<DeviceList | null>(null);
 const mcp = ref<{ path: string; exists: boolean; json_preview: string } | null>(null);
 
 async function setMcp() {
@@ -34,13 +35,55 @@ async function setMcp() {
   }
 }
 
-async function setGpu(index: number) {
+async function setGpuChoice(value: string) {
   try {
-    ElMessage.success(await api.setMasterGpuDevice(index));
+    if (value === "auto") {
+      ElMessage.success(await api.setMasterGpuAuto());
+    } else {
+      const [backend, idx] = value.split(":");
+      ElMessage.success(await api.setMasterGpuChoice(backend, Number(idx)));
+    }
     gpuSel.value = await api.masterGpuDevices();
   } catch (e) {
     ElMessage.error(String(e));
   }
+}
+
+async function toggleAutoAdapt(v: boolean) {
+  try {
+    ElMessage.success(await api.setAutoAdapt(v));
+    gpuSel.value = await api.masterGpuDevices();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function toggleLocks(key: "ctx" | "ngl", v: boolean) {
+  try {
+    const lockCtx = key === "ctx" ? v : !!gpuSel.value?.lock_ctx;
+    const lockNgl = key === "ngl" ? v : !!gpuSel.value?.lock_ngl;
+    ElMessage.success(await api.setLlamaLocks(lockCtx, lockNgl));
+    gpuSel.value = await api.masterGpuDevices();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+function currentDeviceValue(): string {
+  const c = gpuSel.value?.choice;
+  const devs = gpuSel.value?.devices || [];
+  if (!c?.pinned || !c.backend) return "auto";
+  const norm = (x: string) => x.toLowerCase().replace(/[^a-z0-9]/g, "");
+  let match = c.adapter
+    ? devs.find(
+        (d) =>
+          d.backend === c.backend &&
+          (norm(d.name).includes(norm(c.adapter!.name)) ||
+            norm(c.adapter!.name).includes(norm(d.name))),
+      )
+    : undefined;
+  if (!match && !c.adapter) match = devs.find((d) => d.backend === c.backend);
+  return match ? `${match.backend}:${match.index}` : "auto";
 }
 
 async function toggleAutostart(v: boolean) {
@@ -174,22 +217,50 @@ onMounted(async () => {
         <el-switch :model-value="autostart" @change="(v: boolean) => toggleAutostart(v)" />
       </div>
       <div class="row" style="margin-bottom: 12px">
-        <span>本机计算 GPU（多显卡机器默认撞核显会明显变慢）</span>
+        <span>本机计算设备（保存物理显卡指纹 + 后端偏好，设备重排不会串卡）</span>
         <el-select
-          :model-value="gpuSel?.current ?? -1"
+          :model-value="currentDeviceValue()"
           size="small"
-          style="width: 300px"
+          style="width: 360px"
           placeholder="等待设备枚举…"
-          @change="(v: number) => setGpu(v)"
+          @change="(v: string) => setGpuChoice(v)"
         >
-          <el-option label="自动（性能优先，专用显存大的优先）" :value="-1" />
+          <el-option label="自动（专用显存足够 > CUDA 优先 > 成功记录复用）" value="auto" />
           <el-option
             v-for="d in gpuSel?.devices || []"
-            :key="d.index"
-            :label="`${d.backend || 'Vulkan'}#${d.index} · ${d.name}`"
-            :value="d.index"
+            :key="`${d.backend}:${d.index}`"
+            :label="`${d.backend}#${d.index} · ${d.name}${d.vram_mb ? `（${d.vram_mb} MiB）` : ''}`"
+            :value="`${d.backend}:${d.index}`"
           />
         </el-select>
+      </div>
+      <el-alert
+        v-if="gpuSel?.choice?.pending_reason"
+        type="warning"
+        :closable="false"
+        :title="`设备设置待确认：${gpuSel.choice.pending_reason}`"
+        style="margin-bottom: 12px"
+      />
+      <div class="row" style="margin-bottom: 12px">
+        <span>失败自动适配（每次启动最多 2 次，每次只调整一类参数）</span>
+        <el-switch
+          :model-value="gpuSel?.auto_adapt ?? true"
+          @change="(v: boolean) => toggleAutoAdapt(v)"
+        />
+      </div>
+      <div class="row" style="margin-bottom: 12px">
+        <span>锁定上下文大小（禁止自动降低）</span>
+        <el-switch
+          :model-value="gpuSel?.lock_ctx ?? false"
+          @change="(v: boolean) => toggleLocks('ctx', v)"
+        />
+      </div>
+      <div class="row" style="margin-bottom: 12px">
+        <span>锁定 GPU 层数（禁止自动降低）</span>
+        <el-switch
+          :model-value="gpuSel?.lock_ngl ?? false"
+          @change="(v: boolean) => toggleLocks('ngl', v)"
+        />
       </div>
       <div class="row">
         <span>深色模式</span>
