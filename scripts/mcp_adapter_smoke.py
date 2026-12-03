@@ -89,6 +89,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     if len(sys.argv) != 2:
         print("usage: mcp_adapter_smoke.py <llan-mcp.exe>", file=sys.stderr)
         return 2
