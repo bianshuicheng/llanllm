@@ -128,8 +128,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --features master --test exporte
 ### 单元测试 / 前端构建（已通过）
 
 - 工作流：`.github/workflows/ci.yml`（push main / PR / 手动）
-- 运行：[47057627667](https://github.com/bianshuicheng/llanllm/actions/runs/47057627667)（最终代码）
-- 提交：`5e0cdea`（其后仅文档）
+- 运行：[47059690015](https://github.com/bianshuicheng/llanllm/actions/runs/47059690015)（最终代码）
+- 提交：`63db5e3`（其后仅文档）
 - 结果：`master` 69 passed / `agent` 61 passed / 0 failed；`vite build` 成功。
 - 说明：CI 迭代暴露并修复：
   1. `device.rs` 引用克隆、`gguf.rs` match 分支类型不一致（编译错误）；
