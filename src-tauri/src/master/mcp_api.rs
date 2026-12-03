@@ -273,11 +273,11 @@ mod tests {
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|c| c.parse().ok())
             .unwrap_or(0);
-        let body = text.split_once("
-
-
-
-").map(|x| x.1.to_string()).unwrap_or_default();
+        let sep = "\r\n\r\n";
+        let body = text
+            .split_once(sep)
+            .map(|x| x.1.to_string())
+            .unwrap_or_default();
         (code, body)
     }
 
