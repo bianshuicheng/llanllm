@@ -43,7 +43,8 @@ pub fn run() {
                 let cfg = cfg_from_json.or(cfg_from_tail);
                 if let Some(cfg) = cfg {
                     let master_ip = cfg.master_ip.trim().to_string();
-                    if !master_ip.is_empty() {
+                    // 手动指定过地址时不覆盖（用户可能已发现安装包注入的 IP 不可达）
+                    if !master_ip.is_empty() && state.addr_hint().is_none() {
                         state.set_addr_hint(&master_ip, cfg.ctl_port);
                     }
                     state.set_bootstrap(&cfg.token_id, &cfg.token);
@@ -98,6 +99,10 @@ pub fn run() {
             set_agent_device,
             set_agent_device_auto,
             set_agent_compute_mode,
+            set_agent_master_addr,
+            clear_agent_master_addr,
+            open_agent_log_dir,
+            agent_diag,
         ])
         .run(tauri::generate_context!())
         .ok(); // 托盘「退出」触发 app.exit()，此处正常返回（子进程由 Job Object 整树终止）
@@ -264,6 +269,46 @@ pub fn set_agent_compute_mode(
         "计算模式已设为 {}，rpc-server 已重启",
         crate::common::compute_mode::ComputeMode::from_i64(mode).label()
     ))
+}
+
+/// 手动指定主控地址：绕过广播不通/跨网段/防火墙拦截 UDP 的情况。
+#[tauri::command]
+pub fn set_agent_master_addr(
+    state: State<'_, Arc<AgentState>>,
+    ip: String,
+    port: Option<u16>,
+) -> Result<String, String> {
+    let port = port.filter(|p| *p > 0).unwrap_or(crate::common::protocol::CONTROL_PORT);
+    state.set_manual_master(&ip, port)?;
+    Ok(format!(
+        "已指定主控 {ip}:{port}，正在尝试连接；连接日志已写入 {}",
+        state.conn_log_path()
+    ))
+}
+
+#[tauri::command]
+pub fn clear_agent_master_addr(state: State<'_, Arc<AgentState>>) -> String {
+    state.clear_manual_master();
+    "已清除手动主控地址，恢复广播发现".into()
+}
+
+#[tauri::command]
+pub fn open_agent_log_dir(state: State<'_, Arc<AgentState>>) -> Result<(), String> {
+    let p = std::path::Path::new(&state.conn_log_path());
+    let dir = p.parent().unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
+    #[cfg(windows)]
+    std::process::Command::new("explorer")
+        .arg(dir)
+        .spawn()
+        .map_err(|e| format!("打开目录失败: {e}"))?;
+    Ok(())
+}
+
+/// 完整诊断包（连接候选/发现/日志文件尾部，供用户复制发回排查）
+#[tauri::command]
+pub fn agent_diag(state: State<'_, Arc<AgentState>>) -> serde_json::Value {
+    state.diag_json()
 }
 
 #[tauri::command]

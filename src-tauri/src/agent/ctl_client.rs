@@ -16,6 +16,7 @@ use crate::common::protocol::{
     HandshakeMsg,
 };
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use x25519_dalek::PublicKey;
 
@@ -24,41 +25,92 @@ const DIR_R2I: u8 = 0x02; // 应答方（主控）→ 发起方（被控）
 
 pub async fn run_ctl_client(state: Arc<AgentState>) {
     let mut backoff = 2u64;
+    let mut last_wait_log = Instant::now() - Duration::from_secs(60);
+    let mut last_no_cred_log = Instant::now() - Duration::from_secs(60);
     loop {
         let paired = state.is_paired();
         let pin = if paired { None } else { state.peek_pending_pin() };
         let bootstrap = if paired { None } else { state.peek_bootstrap() };
-        let addr = state.pick_master_addr();
+        let candidates = state.master_candidates();
+        state.set_ctl_connected(false);
 
-        match (paired, &addr) {
-            // 已配对：维持控制会话
-            (true, Some(addr)) => {
-                if let Err(e) = ctl_session(&state, addr).await {
-                    state.push_ui_log(format!("控制会话断开：{e}，稍后自动重连"));
-                } else {
-                    backoff = 2;
-                }
+        if candidates.is_empty() {
+            if last_wait_log.elapsed() >= Duration::from_secs(10) {
+                last_wait_log = Instant::now();
+                let hint = state.addr_hint();
+                state.conn_log(format!(
+                    "尚未发现主控：已广播心跳，等待 UDP {} 应答；{}。可在下方「连接诊断」手动填写主控 IP。",
+                    crate::common::protocol::DISCOVERY_PORT,
+                    match hint {
+                        Some((ip, p)) => format!("当前指定地址 {ip}:{p}"),
+                        None => "当前未指定地址".to_string(),
+                    }
+                ));
             }
-            // 未配对 + 凭证 + 已发现主控：主动配对
-            (false, Some(addr)) => {
-                let attempt = match (&bootstrap, &pin) {
-                    (Some((tid, tok)), _) => try_pair(&state, addr, tid.clone(), Some(tok.clone())).await,
-                    (_, Some(p)) => try_pair(&state, addr, String::new(), Some(p.clone())).await,
-                    _ => Ok(()),
-                };
-                match attempt {
-                    Ok(()) => backoff = 2,
-                    Err(e) => state.push_ui_log(format!(
-                        "配对尝试失败（{}:{}）：{e}",
-                        addr.0, addr.1
-                    )),
-                }
-            }
-            // 未配对且还没发现主控：安静等待心跳/存在应答
-            _ => {}
+            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(10);
+            continue;
         }
-        tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-        backoff = (backoff * 2).min(10);
+
+        let mut connected_this_round = false;
+        for cand in &candidates {
+            let addr = (cand.ip.clone(), cand.port);
+            state.conn_log(format!(
+                "尝试连接主控 {}:{}（来源：{}，此前连续失败 {} 次）",
+                addr.0, addr.1, cand.source, cand.failures
+            ));
+            let result = if paired {
+                ctl_session(&state, &addr).await
+            } else {
+                match (&bootstrap, &pin) {
+                    (Some((tid, tok)), _) => {
+                        try_pair(&state, &addr, tid.clone(), Some(tok.clone())).await
+                    }
+                    (_, Some(p)) => try_pair(&state, &addr, String::new(), Some(p.clone())).await,
+                    _ => {
+                        if last_no_cred_log.elapsed() >= Duration::from_secs(30) {
+                            last_no_cred_log = Instant::now();
+                            state.conn_log(
+                                "未配对且没有可用凭证：请输入主控 PIN，或使用主控导出的被控端安装包"
+                                    .into(),
+                            );
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                }
+            };
+            state.set_ctl_connected(false);
+            match result {
+                Ok(()) => {
+                    state.note_conn_success(
+                        &addr,
+                        if paired {
+                            "控制会话正常结束"
+                        } else {
+                            "配对会话正常结束"
+                        },
+                    );
+                    connected_this_round = true;
+                    backoff = 2;
+                    break;
+                }
+                Err(e) => {
+                    state.note_conn_failure(&addr, &e);
+                    // 已配对主控身份不符/被拒绝：不再尝试其它地址，避免误连别人的主控
+                    if paired && (e.contains("身份不匹配") || e.contains("拒绝")) {
+                        break;
+                    }
+                }
+            }
+        }
+        if !connected_this_round {
+            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(10);
+        } else {
+            // 会话结束立即重连（1s 退避，避免断线风暴）
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 }
 
@@ -71,10 +123,14 @@ async fn try_pair(
     secret: Option<String>,
 ) -> Result<(), String> {
     let addr_str = format!("{}:{}", addr.0, addr.1);
-    let mut stream = tokio::time::timeout(std::time::Duration::from_secs(5), TcpStream::connect(&addr_str))
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr_str))
         .await
-        .map_err(|_| "连接主控超时".to_string())?
-        .map_err(|e| format!("连接失败: {e}"))?;
+        .map_err(|_| {
+            format!(
+                "连接主控 {addr_str} 超时（5 秒）：检查主控 IP 是否正确、主控端防火墙是否放行 TCP 47891、两台电脑是否同网段"
+            )
+        })?
+        .map_err(|e| format!("连接 {addr_str} 失败：{}", connect_error_hint(&e)))?;
 
     let (sk, pk) = random_ephemeral();
     let salt = random_bytes(16);
@@ -190,7 +246,12 @@ async fn try_pair(
     }
 
     // 同一连接转为控制会话（seq 从 1 继续）
-    serve_session(state, stream, Aead::new(k_i2r), Aead::new(k_r2i), 1, 1).await
+    state.conn_log(format!("配对成功：主控「{done_master_name}」({ip})，控制通道建立"));
+    state.note_conn_success(addr, "配对成功");
+    state.set_ctl_connected(true);
+    let r = serve_session(state, stream, Aead::new(k_i2r), Aead::new(k_r2i), 1, 1).await;
+    state.set_ctl_connected(false);
+    r
 }
 
 /// 已配对：用 node_key 建立持久控制会话
@@ -199,10 +260,14 @@ async fn ctl_session(state: &Arc<AgentState>, addr: &(String, u16)) -> Result<()
     let expect_master = state.master_id().ok_or("未配对")?;
     let addr_str = format!("{}:{}", addr.0, addr.1);
 
-    let mut stream = tokio::time::timeout(std::time::Duration::from_secs(5), TcpStream::connect(&addr_str))
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr_str))
         .await
-        .map_err(|_| "连接主控超时".to_string())?
-        .map_err(|e| format!("连接失败: {e}"))?;
+        .map_err(|_| {
+            format!(
+                "连接主控 {addr_str} 超时（5 秒）：检查主控 IP 是否正确、主控端防火墙是否放行 TCP 47891、两台电脑是否同网段"
+            )
+        })?
+        .map_err(|e| format!("连接 {addr_str} 失败：{}", connect_error_hint(&e)))?;
 
     let (sk, pk) = random_ephemeral();
     let salt = random_bytes(16);
@@ -253,8 +318,30 @@ async fn ctl_session(state: &Arc<AgentState>, addr: &(String, u16)) -> Result<()
     let (k_i2r, k_r2i) = derive_session_keys(&shared, &salt2);
 
     // 首条指令兼做双向认证（两端都必须持有 node_key）
-    state.push_ui_log(format!("已连接主控 {}:{}", addr.0, addr.1));
-    serve_session(state, stream, Aead::new(k_i2r), Aead::new(k_r2i), 0, 0).await
+    state.conn_log(format!("控制通道已建立：{}:{}", addr.0, addr.1));
+    state.note_conn_success(addr, "控制会话已认证");
+    state.set_ctl_connected(true);
+    let r = serve_session(state, stream, Aead::new(k_i2r), Aead::new(k_r2i), 0, 0).await;
+    state.set_ctl_connected(false);
+    r
+}
+
+/// 把系统连接错误翻译成可执行的中文提示。
+fn connect_error_hint(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    let low = s.to_lowercase();
+    let hint = if low.contains("refused") {
+        "主控端口未监听：主控程序可能未启动，或控制端口不是 47891"
+    } else if low.contains("timed out") || low.contains("timeout") {
+        "超时：最常见是主控端 Windows 防火墙拦截入站 TCP 47891（需要放行本地子网），或 IP 不可达"
+    } else if low.contains("unreachable") {
+        "网络不可达：检查 IP 是否填错、是否在同一网段/VLAN"
+    } else if low.contains("reset") {
+        "连接被重置：可能被安全软件拦截，或主控端程序异常"
+    } else {
+        "网络错误"
+    };
+    format!("{s}（{hint}）")
 }
 
 /// 会话服务循环：收主控指令（R2I）→ dispatch → 应答（I2R）

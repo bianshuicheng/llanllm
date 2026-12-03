@@ -7,6 +7,67 @@ import { fmtBytes, type AgentStatusView } from "../../types";
 const st = ref<AgentStatusView | null>(null);
 const pin = ref("");
 const submitting = ref(false);
+const manualIp = ref("");
+const manualPort = ref(47891);
+
+const hintText = computed(() => {
+  const h = st.value?.addr_hint;
+  return h ? `${h.ip}:${h.port}` : "无（等待广播发现）";
+});
+const presenceText = computed(() => {
+  const s = st.value?.last_presence_s_ago;
+  return s == null ? "尚未收到主控应答" : `${s} 秒前`;
+});
+const lastConnErrorText = computed(() => {
+  const e = st.value?.last_conn_error;
+  if (!e) return "";
+  return `${new Date(e[0]).toLocaleString()} · ${e[1]}`;
+});
+
+function masterLabel(m: { master_id: string; ip: string; port: number }): string {
+  return `${m.master_id.slice(0, 8)}… @ ${m.ip}:${m.port}`;
+}
+function candidateLabel(c: { ip: string; port: number; source: string; failures: number }): string {
+  return `${c.ip}:${c.port} · ${c.source}（失败 ${c.failures} 次）`;
+}
+
+async function saveMasterAddr() {
+  const ip = manualIp.value.trim();
+  if (!ip) {
+    ElMessage.warning("请输入主控电脑的 IP（可在主控台状态页看到）");
+    return;
+  }
+  try {
+    ElMessage.success(await api.setAgentMasterAddr(ip, manualPort.value));
+    refresh();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function clearMasterAddr() {
+  try {
+    ElMessage.success(await api.clearAgentMasterAddr());
+    manualIp.value = "";
+    refresh();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+function openLogDir() {
+  api.openAgentLogDir().catch((e) => ElMessage.error(String(e)));
+}
+
+async function copyDiag() {
+  try {
+    const d = await api.agentDiag();
+    await navigator.clipboard.writeText(JSON.stringify(d, null, 2));
+    ElMessage.success("诊断信息已复制（含连接候选与最近连接日志）");
+  } catch (e) {
+    ElMessage.error(`复制失败：${e}`);
+  }
+}
 
 const paired = computed(() => !!st.value?.paired);
 
@@ -169,6 +230,79 @@ onUnmounted(() => {
       </div>
       <span :class="['node-dot', st?.rpc_running ? 'online' : 'offline']" style="transform: scale(1.6)" />
     </div>
+
+    <!-- 连接诊断：广播/发现/候选/最近错误/手动主控地址 -->
+    <el-card shadow="never" style="margin-top: 14px">
+      <template #header>
+        <div style="display: flex; justify-content: space-between; align-items: center">
+          <span>连接诊断</span>
+          <el-tag :type="st?.ctl_connected ? 'success' : 'warning'" size="small">
+            {{ st?.ctl_connected ? "控制通道已连接" : "控制通道未连接" }}
+          </el-tag>
+        </div>
+      </template>
+      <el-descriptions :column="2" size="small" border>
+        <el-descriptions-item label="本机 IP">
+          {{ (st?.ips || []).join(", ") || "-" }}
+        </el-descriptions-item>
+        <el-descriptions-item label="广播目标">
+          {{ (st?.broadcast_targets || []).join(", ") || "等待心跳启动" }}
+        </el-descriptions-item>
+        <el-descriptions-item label="指定主控地址">{{ hintText }}</el-descriptions-item>
+        <el-descriptions-item label="最近主控应答">{{ presenceText }}</el-descriptions-item>
+        <el-descriptions-item label="已发现主控" :span="2">
+          <div v-for="m in st?.discovered_masters || []" :key="m.master_id">
+            {{ masterLabel(m) }}
+          </div>
+          <span v-if="!(st?.discovered_masters || []).length" class="hint">
+            无。若两台电脑能 ping 通，最常见原因是主控端防火墙未放行入站 UDP 47890（广播应答），
+            或两台电脑不在同一子网/VLAN（广播跨不过路由器）。
+          </span>
+        </el-descriptions-item>
+        <el-descriptions-item label="连接候选" :span="2">
+          <div v-for="(c, i) in st?.master_candidates || []" :key="i">{{ candidateLabel(c) }}</div>
+          <span v-if="!(st?.master_candidates || []).length" class="hint">
+            暂无候选：等待广播发现，或在下方手动填写主控 IP。
+          </span>
+        </el-descriptions-item>
+      </el-descriptions>
+
+      <el-alert
+        v-if="lastConnErrorText"
+        type="error"
+        :closable="false"
+        :title="`最近连接错误：${lastConnErrorText}`"
+        style="margin-top: 10px"
+      />
+
+      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px">
+        <el-input
+          v-model="manualIp"
+          placeholder="主控 IP，例如 192.168.1.10"
+          size="small"
+          style="width: 220px"
+          @keyup.enter="saveMasterAddr"
+        />
+        <el-input-number
+          v-model="manualPort"
+          :min="1"
+          :max="65535"
+          size="small"
+          controls-position="right"
+          style="width: 130px"
+        />
+        <el-button type="primary" size="small" @click="saveMasterAddr">保存并重连</el-button>
+        <el-button size="small" @click="clearMasterAddr">清除手动地址</el-button>
+        <el-button size="small" @click="openLogDir">打开日志目录</el-button>
+        <el-button size="small" @click="copyDiag">复制诊断</el-button>
+      </div>
+      <p class="hint" style="margin-top: 8px">
+        两台电脑能 ping 通但连不上时：① 在主控端放行入站 TCP 47891 与 UDP 47890
+        （本程序的防火墙规则只放行本地子网，跨网段会被拦）；② 跨网段/VLAN 时广播不通，
+        直接填写主控 IP 即可；③ 连接日志也会写入
+        <code>{{ st?.conn_log_path || "数据目录/agent-connection.log" }}</code>。
+      </p>
+    </el-card>
 
     <!-- 未配对：PIN 输入（安装包注入引导码时隐藏——自动配对进行中，评审 #9） -->
     <el-card v-if="!paired && !st?.bootstrap_pending" shadow="never" style="margin-top: 14px">

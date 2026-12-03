@@ -181,6 +181,14 @@ export interface AgentStatusView {
   device_choice?: DeviceChoice;
   devices?: BackendDevice[];
   device_applied?: [string, number] | null;
+  ctl_connected?: boolean;
+  addr_hint?: { ip: string; port: number } | null;
+  discovered_masters?: { master_id: string; ip: string; port: number }[];
+  master_candidates?: { ip: string; port: number; source: string; failures: number }[];
+  last_conn_error?: [number, string] | null;
+  last_presence_s_ago?: number | null;
+  broadcast_targets?: string[];
+  conn_log_path?: string;
   is_admin: boolean;
   compute_mode: number;
   capability: {

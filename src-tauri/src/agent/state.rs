@@ -6,8 +6,9 @@ use crate::common::device::DeviceChoice;
 use crate::common::paths;
 use crate::common::sysinfo::{gpu_live_metrics, GpuInfo, MetricsCollector};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,8 +38,18 @@ pub struct AgentState {
     app: Mutex<Option<tauri::AppHandle>>,
     /// 广播发现到的主控：master_id → (ip, ctl_port)
     discovered: Mutex<HashMap<String, (String, u16)>>,
-    /// 安装包注入的主控地址提示（优先级最高）
+    /// 主控地址提示：手动填写优先，其次安装包注入（未配对时使用）
     addr_hint: Mutex<Option<(String, u16)>>,
+    /// 每个主控地址的连续失败次数（用于提示失联后改用其它候选）
+    conn_failures: Mutex<HashMap<String, u32>>,
+    /// 最近一次连接错误（毫秒时间戳 + 文本，界面诊断展示）
+    last_conn_error: Mutex<Option<(i64, String)>>,
+    /// 最近一次收到主控 UDP 应答的时间（毫秒时间戳）
+    last_presence_at: Mutex<Option<i64>>,
+    /// 控制通道当前是否已建立（界面显示）
+    ctl_connected: AtomicBool,
+    /// 连接事件日志文件（持久化，重启后仍可查看）
+    conn_log_path: PathBuf,
     /// 节点监控采集器（CPU/内存/网络速率；heartbeat 每 2s 快照一次）
     metrics: Mutex<MetricsCollector>,
     /// 最近一次 GPU 实时指标（NVIDIA 有值；核显为 None）
@@ -53,6 +64,96 @@ pub struct UpdateSession {
     pub path: PathBuf,
     pub size: u64,
     pub written: u64,
+}
+
+/// 一个待尝试的主控地址。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MasterCandidate {
+    pub ip: String,
+    pub port: u16,
+    /// 候选来源（界面/日志用）：安装包/手动指定、广播发现、配对记录
+    pub source: String,
+    pub failures: u32,
+}
+
+/// 纯函数：主控连接候选排序（单元测试覆盖）。
+pub fn rank_master_candidates(
+    paired: bool,
+    paired_master_id: Option<&str>,
+    saved: Option<(&str, u16)>,
+    hint: Option<(&str, u16)>,
+    discovered: &[(String, String, u16)],
+    failures: &HashMap<String, u32>,
+) -> Vec<MasterCandidate> {
+    fn fail(failures: &HashMap<String, u32>, ip: &str, port: u16) -> u32 {
+        *failures.get(&format!("{ip}:{port}")).unwrap_or(&0)
+    }
+    let mut out: Vec<MasterCandidate> = Vec::new();
+    let mut push = |ip: &str, port: u16, source: &str| {
+        let ip = ip.trim();
+        if ip.is_empty() || port == 0 {
+            return;
+        }
+        if out.iter().any(|c| c.ip == ip && c.port == port) {
+            return;
+        }
+        out.push(MasterCandidate {
+            ip: ip.to_string(),
+            port,
+            source: source.to_string(),
+            failures: fail(failures, ip, port),
+        });
+    };
+
+    let mut disc: Vec<(String, String, u16)> = discovered.to_vec();
+    disc.sort_by_key(|(id, ip, port)| (fail(failures, ip, *port), id.clone()));
+
+    if paired {
+        if let Some(mid) = paired_master_id {
+            if let Some((_, ip, port)) = disc.iter().find(|(id, _, _)| id.as_str() == mid) {
+                push(ip, *port, "发现（已配对主控）");
+            }
+        }
+        if let Some((ip, port)) = saved {
+            push(ip, port, "配对记录");
+        }
+        // 已配对：不主动尝试其它主控（避免误连），只保留本主控的候选
+        if let Some((ip, port)) = hint {
+            push(ip, port, "地址提示");
+        }
+    } else {
+        if let Some((ip, port)) = hint {
+            if fail(failures, ip, port) < 2 {
+                push(ip, port, "安装包/手动指定");
+            }
+        }
+        for (_, ip, port) in disc {
+            push(&ip, port, "广播发现");
+        }
+        if let Some((ip, port)) = hint {
+            push(ip, port, "安装包/手动指定（重试）");
+        }
+        if let Some((ip, port)) = saved {
+            push(ip, port, "历史配对记录");
+        }
+    }
+    out
+}
+
+fn tail_lines(path: &std::path::Path, n: usize) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut v: Vec<String> = text.lines().rev().take(n).map(|s| s.to_string()).collect();
+    v.reverse();
+    v
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 const PIN_TTL: Duration = Duration::from_secs(300);
@@ -86,6 +187,17 @@ impl AgentState {
             .get_setting("compute_mode")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
+        // 手动指定的主控地址优先于安装包注入；未配对时用它绕过广播隔离
+        let manual_ip = db
+            .get_setting("manual_master_ip")
+            .filter(|s| !s.trim().is_empty());
+        let manual_port = db
+            .get_setting("manual_master_port")
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|p| *p > 0)
+            .unwrap_or(crate::common::protocol::CONTROL_PORT);
+        let addr_hint = manual_ip.map(|ip| (ip, manual_port));
+        let conn_log_path = paths::data_dir().join("agent-connection.log");
 
         Ok(AgentState {
             db,
@@ -106,7 +218,12 @@ impl AgentState {
             ui_logs: Mutex::new(Vec::new()),
             app: Mutex::new(None),
             discovered: Mutex::new(HashMap::new()),
-            addr_hint: Mutex::new(None),
+            addr_hint: Mutex::new(addr_hint),
+            conn_failures: Mutex::new(HashMap::new()),
+            last_conn_error: Mutex::new(None),
+            last_presence_at: Mutex::new(None),
+            ctl_connected: AtomicBool::new(false),
+            conn_log_path,
             metrics: Mutex::new(MetricsCollector::default()),
             gpu_live: Mutex::new(None),
             update_rx: Mutex::new(None),
@@ -180,29 +297,145 @@ impl AgentState {
             .insert(master_id.to_string(), (ip.to_string(), port));
     }
 
-    /// 安装包注入的主控地址（优先级最高）
+    /// 安装包注入的主控地址（未配对时的优先候选）
     pub fn set_addr_hint(&self, ip: &str, port: u16) {
+        let ip = ip.trim();
+        if ip.is_empty() || port == 0 {
+            return;
+        }
         *self.addr_hint.lock().unwrap() = Some((ip.to_string(), port));
+        self.conn_log(format!("主控地址提示：{ip}:{port}（来自安装包/手动设置）"));
     }
 
-    /// 选出要连接的主控地址：已配对 → 匹配 master_id 的发现项或已存 IP；
-    /// 未配对 → 注入提示优先，其次任意发现项。
-    pub fn pick_master_addr(&self) -> Option<(String, u16)> {
-        if let Some(hint) = self.addr_hint.lock().unwrap().clone() {
-            return Some(hint);
+    pub fn addr_hint(&self) -> Option<(String, u16)> {
+        self.addr_hint.lock().unwrap().clone()
+    }
+
+    pub fn clear_addr_hint(&self) {
+        *self.addr_hint.lock().unwrap() = None;
+    }
+
+    /// 手动指定主控地址：持久化，并立即作为第一候选重连。
+    pub fn set_manual_master(&self, ip: &str, port: u16) -> Result<(), String> {
+        let ip = ip.trim();
+        if ip.is_empty() {
+            return Err("请输入主控 IP（例如 192.168.1.10）".into());
         }
-        let discovered = self.discovered.lock().unwrap();
-        if let Some(mid) = self.master_id.lock().unwrap().clone() {
-            if let Some(addr) = discovered.get(&mid) {
-                return Some(addr.clone());
-            }
-            // 发现表里还没有，用配对时记录的 IP
-            if let Some(ip) = self.master_ip.lock().unwrap().clone() {
-                return Some((ip, crate::common::protocol::CONTROL_PORT));
-            }
-            return None;
+        if port == 0 {
+            return Err("端口必须是 1-65535".into());
         }
-        discovered.values().next().cloned()
+        *self.addr_hint.lock().unwrap() = Some((ip.to_string(), port));
+        self.conn_failures.lock().unwrap().clear();
+        let _ = self.db.set_setting("manual_master_ip", ip);
+        let _ = self.db.set_setting("manual_master_port", &port.to_string());
+        self.conn_log(format!("已手动指定主控地址：{ip}:{port}，立即尝试重连"));
+        Ok(())
+    }
+
+    pub fn clear_manual_master(&self) {
+        let _ = self.db.set_setting("manual_master_ip", "");
+        let _ = self.db.set_setting("manual_master_port", "");
+        self.clear_addr_hint();
+        self.conn_failures.lock().unwrap().clear();
+        self.conn_log("已清除手动主控地址，恢复广播发现".into());
+    }
+
+    /// 主控存在应答到达：记录 master_id → (ip, ctl_port)
+    pub fn note_presence(&self, master_id: &str, ip: &str, port: u16) {
+        self.discovered
+            .lock()
+            .unwrap()
+            .insert(master_id.to_string(), (ip.to_string(), port));
+        *self.last_presence_at.lock().unwrap() = Some(now_ms());
+    }
+
+    pub fn last_presence_ago_s(&self) -> Option<u64> {
+        self.last_presence_at
+            .lock()
+            .unwrap()
+            .map(|t| ((now_ms() - t).max(0) / 1000) as u64)
+    }
+
+    /// 连接候选排序（含来源与连续失败次数）。
+    /// 已配对：该主控的发现项 → 配对保存的 IP → 其它发现项 → 地址提示。
+    /// 未配对：地址提示（失败 <2 次时优先）→ 发现项按失败次数 → 提示兜底。
+    pub fn master_candidates(&self) -> Vec<MasterCandidate> {
+        let paired = self.is_paired();
+        let paired_mid = self.master_id();
+        let saved_ip = self.master_ip();
+        let hint = self.addr_hint();
+        let discovered: Vec<(String, String, u16)> = self
+            .discovered
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, (ip, port))| (id.clone(), ip.clone(), *port))
+            .collect();
+        let failures = self.conn_failures.lock().unwrap().clone();
+        rank_master_candidates(
+            paired,
+            paired_mid.as_deref(),
+            saved_ip
+                .as_deref()
+                .map(|ip| (ip, crate::common::protocol::CONTROL_PORT)),
+            hint.as_ref().map(|(ip, port)| (ip.as_str(), *port)),
+            &discovered,
+            &failures,
+        )
+    }
+
+    /// 连接成功：清除该地址失败计数与最近错误。
+    pub fn note_conn_success(&self, addr: &(String, u16), how: &str) {
+        let key = format!("{}:{}", addr.0, addr.1);
+        self.conn_failures.lock().unwrap().remove(&key);
+        *self.last_conn_error.lock().unwrap() = None;
+        self.conn_log(format!("连接成功：{key}（{how}）"));
+    }
+
+    /// 连接失败：累计该地址失败次数并记录原因（界面与日志文件可见）。
+    pub fn note_conn_failure(&self, addr: &(String, u16), err: &str) {
+        let key = format!("{}:{}", addr.0, addr.1);
+        let n = {
+            let mut f = self.conn_failures.lock().unwrap();
+            let e = f.entry(key.clone()).or_insert(0);
+            *e += 1;
+            *e
+        };
+        *self.last_conn_error.lock().unwrap() = Some((now_ms(), err.to_string()));
+        self.conn_log(format!("连接失败：{key}（连续第 {n} 次）：{err}"));
+    }
+
+    pub fn set_ctl_connected(&self, on: bool) {
+        self.ctl_connected.store(on, Ordering::Relaxed);
+    }
+
+    /// 连接事件日志：时间戳 + 追加到数据目录文件（>2MB 轮转），同时进入界面日志。
+    pub fn conn_log(&self, msg: impl Into<String>) {
+        let line = format!(
+            "{} [连接] {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            msg.into()
+        );
+        if let Ok(md) = std::fs::metadata(&self.conn_log_path) {
+            if md.len() > 2 * 1024 * 1024 {
+                let _ = std::fs::rename(
+                    &self.conn_log_path,
+                    self.conn_log_path.with_extension("log.1"),
+                );
+            }
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.conn_log_path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+        self.push_ui_log(line);
+    }
+
+    pub fn conn_log_path(&self) -> String {
+        self.conn_log_path.to_string_lossy().into_owned()
     }
 
     pub fn clear_pending_pin(&self) {
@@ -260,6 +493,11 @@ impl AgentState {
         let _ = self.db.set_setting("master_id", master_id);
         let _ = self.db.set_setting("master_name", master_name);
         let _ = self.db.set_setting("master_ip", master_ip);
+        // 已配对：以后按 master_id 发现或配对记录重连，地址提示不再优先
+        self.clear_addr_hint();
+        let _ = self.db.set_setting("manual_master_ip", "");
+        let _ = self.db.set_setting("manual_master_port", "");
+        self.conn_log(format!("配对完成：主控 {master_name}（{master_ip}）"));
         self.emit_state();
         Ok(())
     }
@@ -509,6 +747,14 @@ impl AgentState {
             "master_id": self.master_id(),
             "master_name": self.master_name(),
             "master_ip": self.master_ip(),
+            "ctl_connected": self.ctl_connected.load(Ordering::Relaxed),
+            "addr_hint": self.addr_hint().map(|(ip, p)| serde_json::json!({"ip": ip, "port": p})),
+            "discovered_masters": self.discovered.lock().unwrap().iter().map(|(id, (ip, p))| serde_json::json!({"master_id": id, "ip": ip, "port": p})).collect::<Vec<_>>(),
+            "master_candidates": self.master_candidates().iter().map(|c| serde_json::json!({"ip": c.ip, "port": c.port, "source": c.source, "failures": c.failures})).collect::<Vec<_>>(),
+            "last_conn_error": self.last_conn_error.lock().unwrap().clone(),
+            "last_presence_s_ago": self.last_presence_ago_s(),
+            "broadcast_targets": crate::common::sysinfo::broadcast_targets().iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "conn_log_path": self.conn_log_path(),
             "rpc_running": rpc_running,
             "rpc_pid": rpc_pid,
             "rpc_uptime_s": rpc_uptime,
@@ -544,6 +790,18 @@ impl AgentState {
             "rpc_running": self.rpc.status().0,
             "rpc_logs": self.rpc.tail_logs(300),
             "ui_logs": self.ui_logs.lock().unwrap().clone(),
+            "connection": {
+                "ctl_connected": self.ctl_connected.load(Ordering::Relaxed),
+                "addr_hint": self.addr_hint().map(|(ip, p)| serde_json::json!({"ip": ip, "port": p})),
+                "discovered_masters": self.discovered.lock().unwrap().iter().map(|(id, (ip, p))| serde_json::json!({"master_id": id, "ip": ip, "port": p})).collect::<Vec<_>>(),
+                "master_candidates": self.master_candidates().iter().map(|c| serde_json::json!({"ip": c.ip, "port": c.port, "source": c.source, "failures": c.failures})).collect::<Vec<_>>(),
+                "last_conn_error": self.last_conn_error.lock().unwrap().clone(),
+                "last_presence_s_ago": self.last_presence_ago_s(),
+                "local_ips": crate::common::sysinfo::local_ips(),
+                "broadcast_targets": crate::common::sysinfo::broadcast_targets().iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                "hint": self.addr_hint(),
+            },
+            "connection_logs": tail_lines(&self.conn_log_path, 300),
         })
     }
 }
@@ -682,4 +940,66 @@ fn load_node_key() -> Option<[u8; 32]> {
 fn save_node_key(key: &[u8; 32]) -> Result<(), String> {
     let enc = crate::common::crypto::dpapi_protect(key)?;
     std::fs::write(node_key_path(), enc).map_err(|e| format!("保存密钥失败: {e}"))
+}
+
+#[cfg(test)]
+mod conn_tests {
+    use super::*;
+
+    fn discovery(id: &str, ip: &str, port: u16) -> (String, String, u16) {
+        (id.into(), ip.into(), port)
+    }
+
+    #[test]
+    fn unpaired_prefers_hint_until_two_failures() {
+        let hint = Some(("10.0.0.5", 47891));
+        let disc = vec![discovery("m1", "10.0.0.9", 47891)];
+        let empty = HashMap::new();
+        let out = rank_master_candidates(false, None, None, hint, &disc, &empty);
+        assert_eq!(out[0].ip, "10.0.0.5");
+        assert_eq!(out[0].source, "安装包/手动指定");
+        assert_eq!(out[1].ip, "10.0.0.9", "提示之后应尝试广播发现的主控");
+
+        let mut f = HashMap::new();
+        f.insert("10.0.0.5:47891".to_string(), 2u32);
+        let out = rank_master_candidates(false, None, None, hint, &disc, &f);
+        assert_eq!(out[0].ip, "10.0.0.9", "提示连续失败 2 次后应先试发现地址");
+        assert!(out.iter().any(|c| c.ip == "10.0.0.5"), "提示仍作为兜底候选");
+    }
+
+    #[test]
+    fn paired_prefers_its_own_master_and_ignores_others() {
+        let disc = vec![
+            discovery("other", "10.0.0.7", 47891),
+            discovery("mine", "10.0.0.9", 47891),
+        ];
+        let out = rank_master_candidates(
+            true,
+            Some("mine"),
+            Some(("10.0.0.3", 47891)),
+            Some(("10.0.0.5", 47891)),
+            &disc,
+            &HashMap::new(),
+        );
+        assert_eq!(out[0].ip, "10.0.0.9", "已配对主控的发现地址优先");
+        assert_eq!(out[1].ip, "10.0.0.3", "配对保存的 IP 次之");
+        assert!(!out.iter().any(|c| c.ip == "10.0.0.7"), "不能尝试其它主控");
+    }
+
+    #[test]
+    fn candidates_are_deduped() {
+        let disc = vec![
+            discovery("m1", "10.0.0.5", 47891),
+            discovery("m1", "10.0.0.5", 47891),
+        ];
+        let out = rank_master_candidates(
+            false,
+            None,
+            None,
+            Some(("10.0.0.5", 47891)),
+            &disc,
+            &HashMap::new(),
+        );
+        assert_eq!(out.len(), 1, "同一 ip:port 只保留一次");
+    }
 }

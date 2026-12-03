@@ -87,6 +87,11 @@ export const api = {
   setAgentDevice: (backend: string, index: number) =>
     invoke<string>("set_agent_device", { backend, index }),
   setAgentDeviceAuto: () => invoke<string>("set_agent_device_auto"),
+  setAgentMasterAddr: (ip: string, port?: number) =>
+    invoke<string>("set_agent_master_addr", { ip, port: port ?? null }),
+  clearAgentMasterAddr: () => invoke<string>("clear_agent_master_addr"),
+  openAgentLogDir: () => invoke<void>("open_agent_log_dir"),
+  agentDiag: () => invoke<Record<string, unknown>>("agent_diag"),
 
   // —— HF 下载 ——
   hfListFiles: (repoId: string) =>
