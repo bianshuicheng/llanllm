@@ -367,6 +367,7 @@ MCP（客户端：Cursor；路径取当前安装位置，应用运行时自动�
 
 - CI run [47113216251](https://github.com/bianshuicheng/llanllm/actions/runs/47113216251)：
   master 81 / agent 73 个单元测试通过；真实 MCP 适配器冒烟与真实主控 API 链路冒烟通过；前端 `vite build` 通过。
-- Release [v0.2.2](https://github.com/bianshuicheng/llanllm/releases/tag/v0.2.2)：
-  主控安装包 91,756,803 B（87.51 MiB），被控端 45,461,966 B（43.35 MiB），
-  安装器内容检查无 CUDA DLL；E2E 静默安装通过。
+- Release [v0.2.3](https://github.com/bianshuicheng/llanllm/releases/tag/v0.2.3)
+  （run [47118639067](https://github.com/bianshuicheng/llanllm/actions/runs/47118639067)）：
+  主控安装包 91,732,820 B（87.48 MiB），被控端 45,454,735 B（43.35 MiB），
+  安装器内容检查无 CUDA DLL；E2E 静默安装通过；MCP 适配器冒烟与真实主控 API 链路冒烟均通过。
