@@ -127,7 +127,6 @@ async function refresh() {
     try {
       await refreshModels(false);
       nodes.value = await api.getNodes();
-      status.value = await api.llamaStatus();
     } catch (e) {
       ElMessage.error(`刷新失败：${e}`);
     } finally {
@@ -445,6 +444,7 @@ function stopPoll() {
 onMounted(async () => {
   loadChat();
   await refresh();
+  await pollStatus();
   startPoll();
   listenEvent("models-changed", () => {
     if (isActive) refreshModels(true);
