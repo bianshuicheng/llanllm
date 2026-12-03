@@ -1023,12 +1023,8 @@ onUnmounted(() => {
               size="small"
               placeholder="选择 Cursor/Claude 兼容的 MCP JSON 文件"
               style="flex: 1; min-width: 320px"
-              @change="
-                () => {
-                  localTouched = true;
-                  previewLocalMcp();
-                }
-              "
+              @input="localTouched = true"
+              @change="previewLocalMcp"
             />
             <el-button size="small" @click="pickLocalMcp">选择文件…</el-button>
             <el-button size="small" :disabled="!localDraft" @click="previewLocalMcp">

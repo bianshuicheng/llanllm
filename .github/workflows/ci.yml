@@ -57,3 +57,12 @@ jobs:
 
       - name: Rust tests (agent)
         run: cargo test --manifest-path src-tauri/Cargo.toml --features agent
+
+      - name: Build master binary for MCP chain
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml --features master --bin llanllm-master
+
+      - name: MCP adapter smoke (stdlib mode)
+        run: python -I scripts/mcp_adapter_smoke.py src-tauri/target/release/llanllm-master.exe --mcp-stdio
+
+      - name: MCP real chain smoke (master API + adapter)
+        run: python -I scripts/mcp_real_chain_smoke.py src-tauri/target/release/llanllm-master.exe

@@ -171,6 +171,12 @@ jobs:
           # 真实进程冒烟：mock 主控本地接口 + stdio MCP 握手/工具枚举/只读调用/离线提示
           python -I scripts/mcp_adapter_smoke.py src-tauri/target/release/llanllm-master.exe --mcp-stdio
 
+      - name: MCP real chain smoke (master API + adapter)
+        shell: pwsh
+        run: |
+          # 真实 AppState + 本机只读 HTTP + stdio MCP 适配器（不启动 GUI/局域网端口）
+          python -I scripts/mcp_real_chain_smoke.py src-tauri/target/release/llanllm-master.exe
+
       - name: Build agent installer (template for master)
         run: npm run build:agent
 
