@@ -119,6 +119,7 @@ def main() -> int:
     )
     env = dict(os.environ)
     env["LOCALAPPDATA"] = str(appdata)
+    env["LLAN_MCP_CONFIG"] = str(cfg_dir / "mcp-bridge.json")
 
     child = subprocess.Popen(
         [str(exe)],

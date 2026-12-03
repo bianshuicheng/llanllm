@@ -30,6 +30,12 @@ pub struct BridgeConfig {
 }
 
 pub fn bridge_config_path() -> PathBuf {
+    // 测试/便携场景可覆盖；正式运行使用主控数据目录
+    if let Ok(p) = std::env::var("LLAN_MCP_CONFIG") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
     crate::common::paths::data_dir().join(BRIDGE_CONFIG_FILE)
 }
 
