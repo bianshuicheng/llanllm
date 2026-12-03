@@ -395,6 +395,8 @@ let dirtyModels = false;
 let unlistenModels: (() => void) | null = null;
 let onFocus: (() => void) | null = null;
 const logFollow = ref(true);
+const statusAt = ref<number | null>(null);
+const statusError = ref("");
 
 function onLogScroll(e: Event) {
   const el = e.target as HTMLElement;
@@ -414,14 +416,16 @@ async function pollStatus() {
   polling = true;
   try {
     status.value = await api.llamaStatus();
+    statusAt.value = Date.now();
+    statusError.value = "";
     const reason = status.value?.last_exit_reason;
     if (reason && reason !== lastExitReasonShown && !status.value?.running) {
       lastExitReasonShown = reason;
       offerOomRetry(reason);
     }
     if (!reason) lastExitReasonShown = null;
-  } catch {
-    /* 短暂失败保留旧值 */
+  } catch (e) {
+    statusError.value = `状态刷新失败：${e}（保留最后已知数据）`;
   } finally {
     polling = false;
   }
@@ -501,6 +505,9 @@ onUnmounted(() => {
             </div>
           </template>
 
+          <div v-if="statusError || statusAt" class="hint" style="margin-bottom: 8px">
+            {{ statusError || `最后更新 ${new Date(statusAt).toLocaleTimeString("zh-CN")}` }}
+          </div>
           <el-progress
             v-if="status?.running && !chatReady && loadingPhase"
             :percentage="progressPct"

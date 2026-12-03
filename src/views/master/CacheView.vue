@@ -149,8 +149,14 @@ onMounted(() => {
   window.addEventListener("focus", onWinFocus);
   listenEvent("nodes-changed", (list) => {
     if (!isActive) return;
-    nodes.value = (list as NodeView[]).filter((n) => n.paired);
+    const wasOnline = new Set(nodes.value.filter((n) => n.online).map((n) => n.id));
+    const next = (list as NodeView[]).filter((n) => n.paired);
+    nodes.value = next;
     nodesAt.value = Date.now();
+    // 节点新上线：只补查该节点的缓存，不整批重扫
+    for (const n of next) {
+      if (n.online && !wasOnline.has(n.id)) refreshNodeCache(n, true);
+    }
   }).then((u) => (unlistenNodes = u));
 });
 onActivated(() => {

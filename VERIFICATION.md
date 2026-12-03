@@ -274,3 +274,99 @@ cargo test --manifest-path src-tauri/Cargo.toml --features master --test exporte
 - Release run [47081095784](https://github.com/bianshuicheng/llanllm/actions/runs/47081095784)：
   主控 75 / 被控 70 个单元测试通过，E2E 1 个通过；安装器内容检查通过。
 - 组件包/清单/主控安装包已作为 v0.2.0 资产发布。
+
+## 9. 外部 AI 接入 + 页面原地刷新（v0.2.2）
+
+### 9.1 MCP 只读服务
+
+主控启动时在 `127.0.0.1` 随机端口提供只读 HTTP（/status、/nodes、/errors、/models），
+随机令牌只写入 `%LOCALAPPDATA%\com.llanllm.master\data\mcp-bridge.json`；
+`llanllm-master.exe --mcp-stdio` 为 stdio MCP 适配器（GUI 进程继承管道，已验证）。
+
+| 验证 | 结果 | 状态 |
+|---|---|---|
+| MCP `initialize` / `tools/list` | `llanllm-master`；工具 `llan_master_status`、`llan_nodes_summary`、`llan_last_error`、`llan_models` | 真实进程冒烟（CI） |
+| 只读状态调用 | 返回采样时间/来源/运行状态/后端证据/节点计数；无写操作 | 真实进程冒烟（CI） |
+| 主控接口不可达 | `isError=true`，返回“启动主控台/重新复制配置”下一步，不静默失败 | 真实进程冒烟（CI） |
+| 真实主控 API + 适配器全链路 | `--mcp-api-serve`（真实 AppState + 本机 HTTP）↔ `--mcp-stdio`：握手、枚举 4 个工具、调用 status/nodes 成功；采样来源=`llanllm 主控本地接口` | CI run [47113216251](https://github.com/bianshuicheng/llanllm/actions/runs/47113216251) |
+| 鉴权 | 无 token → 401；正确 token → 200 + JSON | 单元测试 `local_api_requires_token_and_returns_sampled_status` |
+| 脱敏 | /errors 不含原始日志/端点；/nodes 不含 IP；/models 不含路径 | 代码审查 + 响应字段断言 |
+
+**未完成：** 未在用户的 Claude Desktop / Cursor 等真实外部 AI 客户端中写入配置并重启客户端；
+因此“真实客户端注册 → 工具枚举 → AI 主对话调用”仍为 [待验证]。未在用户不知情时修改其客户端配置。
+
+### 9.2 模型 API
+
+当前运行实例真实测试（主控本机发起，端口 8080）：
+
+- Base URL：`http://10.0.0.227:8080/v1`（局域网地址；远端复制时不会使用 127.0.0.1）
+- `GET /models` → 200，模型 ID：`E:\AImodels\lmstudio-community\gemma-4-E4B-it-GGUF\gemma-4-E4B-it-Q4_K_M.gguf`
+- `POST /chat/completions`（128 tokens）→ `连接成功`
+- 客户端机器能否访问该地址、客户端自身的模型发现/对话仍需客户端侧验证 [待验证]。
+
+### 9.3 两份真实提示词样例（已脱敏，不含令牌/密钥）
+
+MCP（客户端：Cursor；路径取当前安装位置，应用运行时自动替换为实际 exe 路径）：
+
+```text
+请帮我把 llanllm 主控台添加到「Cursor（mcpServers）」，让我可以直接问“哪些节点在线、当前模型是否就绪”。
+
+这是本机生成的 MCP 配置：
+```json
+{
+  "mcpServers": {
+    "llanllm": {
+      "command": "D:\APP\LLM主控台\llanllm-master.exe",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
+
+配置中的 command 是本机绝对路径（可能含空格/中文）。请按该客户端的要求合并到现有 MCP 配置，保留其他服务，不要改动无关条目。
+
+加载后请：1) 列出实际可用工具；2) 调用一次 llan_master_status（只读）；3) 告诉我返回的采样时间、在线节点数和当前模型状态。
+成功标准：工具列表中出现 llan_master_status / llan_nodes_summary / llan_last_error / llan_models，且调用返回 isError=false。
+
+如果你不能修改配置文件，请给出准确的图形界面步骤和可粘贴配置；不要猜测配置文件位置。该 MCP 只读，不提供执行命令、改防火墙或升级节点。
+```
+
+模型 API（客户端：Cursor；客户端位于另一台局域网电脑）：
+
+```text
+请在「Cursor」中添加我的本地模型服务。Base URL 为 http://10.0.0.227:8080/v1，模型 ID 为 E:\AImodels\lmstudio-community\gemma-4-E4B-it-GGUF\gemma-4-E4B-it-Q4_K_M.gguf。
+
+请保留已有供应商，从客户端所在机器发起：1) 查询 http://10.0.0.227:8080/v1/models 并确认能看到该模型 ID；2) 发一句“请回复连接成功”。
+如果失败，请区分：地址不可达、服务未就绪（404/空列表）、鉴权失败（401/403）、模型 ID 错误。
+
+可用配置字段：
+{
+  "base_url": "http://10.0.0.227:8080/v1",
+  "model": "E:\AImodels\lmstudio-community\gemma-4-E4B-it-GGUF\gemma-4-E4B-it-Q4_K_M.gguf",
+  "api_key": "",
+  "note": "llama-server 默认未启用 API Key；如客户端必填，请按客户端要求安全输入，不要使用配对密钥。"
+}
+
+如果客户端不支持自定义 OpenAI 兼容供应商，请说明支持条件；不要假设普通云端聊天网页可以直接访问我电脑上的地址。
+```
+
+### 9.4 页面原地刷新
+
+| 优先落点 | 实现 | 验证 |
+|---|---|---|
+| 节点详情 | `detailId` + 从最新 `nodes` 派生；GPU/CUDA/自启请求序号；离线保留最后数据并标时间；重连原地恢复；切换节点先清空 | 代码审查；无 UI 自动化测试 [待验证] |
+| 模型库/推理页 | 后端 `models-changed`（导入/下载完成/移除/重新定位/目录变更）；页面激活补查；保留有效选择，失效提示 | 后端事件代码审查；CI 构建；[待验证] 实际下载切页 |
+| 缓存 | 激活/聚焦刷新；节点上线只补查该节点；远端查询并发 3；批量清理逐台统计；最后采样时间 | 代码审查 [待验证] |
+| 设置/AI/CUDA | 激活/聚焦重读 AI 与 CUDA；CUDA 不再常驻 2s 定时器；本地 MCP 草稿输入时不被后台覆盖 | 代码审查 |
+| 推理日志 | 仅在激活时轮询；底部时跟随，向上阅读保留位置并提供「回到最新」；失败保留最后数据并标时间 | 代码审查 [待验证] |
+
+**未完成：** 无本机安装新版后的 UI 自动化/人工点击回归；节点 A/B 慢响应、切页 20 次、下载中切页等验收项
+目前为代码级序号/生命周期保护，未做真机 UI 验证 [待验证]。
+
+### 9.5 构建与测试
+
+- CI run [47113216251](https://github.com/bianshuicheng/llanllm/actions/runs/47113216251)：
+  master 81 / agent 73 个单元测试通过；真实 MCP 适配器冒烟与真实主控 API 链路冒烟通过；前端 `vite build` 通过。
+- Release [v0.2.2](https://github.com/bianshuicheng/llanllm/releases/tag/v0.2.2)：
+  主控安装包 91,756,803 B（87.51 MiB），被控端 45,461,966 B（43.35 MiB），
+  安装器内容检查无 CUDA DLL；E2E 静默安装通过。
