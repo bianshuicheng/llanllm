@@ -128,8 +128,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --features master --test exporte
 ### 单元测试 / 前端构建（已通过）
 
 - 工作流：`.github/workflows/ci.yml`（push main / PR / 手动）
-- 运行：[47057036161](https://github.com/bianshuicheng/llanllm/actions/runs/47057036161)
-- 提交：`cc16933`
+- 运行：[47057627667](https://github.com/bianshuicheng/llanllm/actions/runs/47057627667)（最终代码）
+- 提交：`5e0cdea`（其后仅文档）
 - 结果：`master` 69 passed / `agent` 61 passed / 0 failed；`vite build` 成功。
 - 说明：CI 迭代暴露并修复：
   1. `device.rs` 引用克隆、`gguf.rs` match 分支类型不一致（编译错误）；
@@ -142,10 +142,17 @@ cargo test --manifest-path src-tauri/Cargo.toml --features master --test exporte
 - [x] `cargo test`（master + agent）通过
 - [x] 前端 `vite build` 通过
 
-### 安装包构建 / 真实安装 E2E（发布 tag 后执行）
+### 安装包构建 / 真实安装 E2E（已通过）
 
-- 工作流：`.github/workflows/release.yml`（tag `v*`）
-- 状态：**待运行**（tag `v0.1.15`）
-- [ ] 主控/被控安装包构建通过
-- [ ] 真实安装 E2E（注入 → 静默安装 → config.json → 卸载）通过
-- [ ] 体积预算通过（1900MB / 1000MB）
+- 工作流：`.github/workflows/release.yml`（tag `v0.1.15`）
+- 运行：[47060121999](https://github.com/bianshuicheng/llanllm/actions/runs/47060121999)
+- 提交：`63db5e3`
+- 结果：
+  - 被控端安装包 561.33 MiB（预算 1000MB）
+  - 主控安装包 1.11 GiB / 1,194,230,559 bytes（预算 1900MB）
+  - 真实安装 E2E：注入引导码 → 静默安装被控端 → 校验 config.json → 卸载，`installer_hook_writes_config ... ok`（59.96s）
+  - 发布资产：[LLM-Master-Console_0.1.15_x64-setup.exe](https://github.com/bianshuicheng/llanllm/releases/download/v0.1.15/LLM-Master-Console_0.1.15_x64-setup.exe)
+- [x] 主控/被控安装包构建通过
+- [x] 真实安装 E2E 通过
+- [x] 体积预算通过（1900MB / 1000MB）
+- 说明：打包阶段唯一警告是 `diag::find_line` 未使用（不影响功能）。
