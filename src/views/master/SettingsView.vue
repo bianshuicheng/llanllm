@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api } from "../../api";
-import type { DeviceList } from "../../types";
+import { fmtBytes, fmtPct, type CudaStatus, type DeviceList } from "../../types";
 
 const info = ref<{
   master_id: string;
@@ -13,9 +13,17 @@ const info = ref<{
   version: string;
 } | null>(null);
 const dark = ref(false);
+const timers: number[] = [];
 const hfMirror = ref("https://huggingface.co");
 const autostart = ref(false);
 const gpuSel = ref<DeviceList | null>(null);
+const cuda = ref<CudaStatus | null>(null);
+const cudaBusy = computed(() => !!cuda.value?.task?.active);
+const cudaPct = computed(() => {
+  const t = cuda.value?.task;
+  if (!t || !t.total) return 0;
+  return Math.min(99.99, (t.bytes / t.total) * 100);
+});
 const mcp = ref<{ path: string; exists: boolean; json_preview: string } | null>(null);
 
 async function setMcp() {
@@ -35,7 +43,122 @@ async function setMcp() {
   }
 }
 
+async function refreshCuda() {
+  try {
+    cuda.value = await api.cudaLocalStatus();
+  } catch {
+    /* 页面轮询忽略瞬时错误 */
+  }
+}
+
+async function downloadCuda(skipConfirm = false) {
+  const c = cuda.value;
+  if (!c?.manifest) {
+    ElMessage.warning(c?.note || "未找到 CUDA 组件清单，请更新主控程序");
+    return;
+  }
+  if (!skipConfirm) {
+    try {
+      await ElMessageBox.confirm(
+        `目标设备：本机 ${c.nvidia_name || ""}
+` +
+          `预计下载 ${fmtBytes(c.manifest.size)}，安装后占用约 ${fmtBytes(c.manifest.install_bytes)}。
+` +
+          (c.driver_present
+            ? "已检测到 NVIDIA 驱动（nvcuda.dll）。"
+            : "⚠️ 未检测到 NVIDIA 驱动（nvcuda.dll）：本功能不安装显卡驱动，装好驱动后 CUDA 才能启用。") +
+          "
+
+CUDA 组件仅在你点击后下载，不会自动触发。",
+        "下载并安装 CUDA 组件",
+        { confirmButtonText: "下载并安装", cancelButtonText: "取消", type: "warning" },
+      );
+    } catch {
+      return;
+    }
+  }
+  try {
+    ElMessage.success(await api.cudaLocalDownload());
+    refreshCuda();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function cancelCuda() {
+  try {
+    ElMessage.success(await api.cudaLocalCancel());
+    refreshCuda();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function activateCuda() {
+  try {
+    ElMessage.success(await api.cudaLocalActivate());
+    refreshCuda();
+    gpuSel.value = await api.masterGpuDevices();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function removeCuda() {
+  try {
+    await ElMessageBox.confirm(
+      "移除本机已启用的 CUDA 组件（删除 ggml-cuda.dll / cublas 等文件，释放约 " +
+        fmtBytes(cuda.value?.manifest?.install_bytes || 0) +
+        "）。CPU/Vulkan 推理不受影响；组件包缓存保留，可再次安装。",
+      "移除此设备的 CUDA 组件",
+      { type: "warning", confirmButtonText: "移除", cancelButtonText: "取消" },
+    );
+    ElMessage.success(await api.cudaLocalRemove());
+    refreshCuda();
+    gpuSel.value = await api.masterGpuDevices();
+  } catch (e) {
+    if (String(e) !== "cancel" && String(e) !== "close") ElMessage.error(String(e));
+  }
+}
+
+async function clearCudaCache() {
+  try {
+    ElMessage.success(await api.cudaLocalClearCache());
+    refreshCuda();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
 async function setGpuChoice(value: string) {
+  if (value === "cuda-missing") {
+    try {
+      await ElMessageBox.confirm(
+        "CUDA 组件尚未安装。
+
+下载后可让本机 NVIDIA 显卡使用 CUDA 后端；也可以先改用可用的 CPU/Vulkan 后端。",
+        "CUDA 组件未安装",
+        {
+          confirmButtonText: "下载 CUDA 组件",
+          cancelButtonText: "改用可用后端",
+          distinguishCancelAndClose: true,
+          type: "info",
+        },
+      );
+      downloadCuda(true);
+    } catch (action) {
+      if (action === "cancel") {
+        try {
+          await api.setMasterGpuAuto();
+          ElMessage.info("已改用自动选择（CPU/Vulkan 可用后端）");
+          gpuSel.value = await api.masterGpuDevices();
+        } catch (e) {
+          ElMessage.error(String(e));
+        }
+      }
+    }
+    return;
+  }
   try {
     if (value === "auto") {
       ElMessage.success(await api.setMasterGpuAuto());
@@ -161,6 +284,9 @@ function toggleDark(v: boolean) {
 
 onMounted(async () => {
   refresh();
+  refreshCuda();
+  const cudaTimer = window.setInterval(refreshCuda, 2000);
+  timers.push(cudaTimer);
   dark.value = localStorage.getItem("llanllm-dark") === "1";
   document.documentElement.classList.toggle("dark", dark.value);
   try {
@@ -183,6 +309,9 @@ onMounted(async () => {
   } catch {
     /* ignore */
   }
+});
+onUnmounted(() => {
+  timers.forEach((t) => window.clearInterval(t));
 });
 </script>
 
@@ -227,6 +356,11 @@ onMounted(async () => {
         >
           <el-option label="自动（专用显存足够 > CUDA 优先 > 成功记录复用）" value="auto" />
           <el-option
+            v-if="cuda?.nvidia_device && !cuda?.installed"
+            label="CUDA（组件未安装，选择后可下载）"
+            value="cuda-missing"
+          />
+          <el-option
             v-for="d in gpuSel?.devices || []"
             :key="`${d.backend}:${d.index}`"
             :label="`${d.backend}#${d.index} · ${d.name}${d.vram_mb ? `（${d.vram_mb} MiB）` : ''}`"
@@ -266,6 +400,118 @@ onMounted(async () => {
         <span>深色模式</span>
         <el-switch :model-value="dark" @change="(v: boolean) => toggleDark(v)" />
       </div>
+    </el-card>
+
+    <el-card shadow="never" style="margin-bottom: 16px">
+      <template #header>
+        <div style="display: flex; justify-content: space-between; align-items: center">
+          <span>CUDA 组件（可选，不随基础包分发）</span>
+          <el-tag size="small" :type="cuda?.installed ? 'success' : 'info'">
+            {{ cuda?.installed ? "已安装" : "未安装" }}
+          </el-tag>
+        </div>
+      </template>
+      <template v-if="cuda">
+        <el-alert
+          v-if="!cuda.nvidia_device"
+          type="info"
+          :closable="false"
+          title="未检测到 NVIDIA 显卡：不需要 CUDA 组件，CPU/Vulkan 可正常推理。"
+        />
+        <template v-else>
+          <el-descriptions :column="2" size="small" border>
+            <el-descriptions-item label="检测到的 NVIDIA 设备">
+              {{ cuda.nvidia_name || "-" }}
+            </el-descriptions-item>
+            <el-descriptions-item label="驱动及设备可用">
+              <el-tag :type="cuda.driver_present ? 'success' : 'warning'" size="small">
+                {{ cuda.driver_present ? "驱动已就绪（nvcuda.dll）" : "未检测到驱动（不安装驱动）" }}
+              </el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="组件已安装">
+              <el-tag :type="cuda.installed ? 'success' : 'info'" size="small">
+                {{ cuda.installed ? cuda.installed_id || "已安装" : "未安装" }}
+              </el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="本次实际使用 CUDA">
+              <el-tag :type="cuda.actual_cuda ? 'success' : 'info'" size="small">
+                {{ cuda.actual_cuda ? "是" : "否（当前 CPU/Vulkan）" }}
+              </el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="组件版本">
+              {{ cuda.manifest ? `${cuda.manifest.id} · CUDA ${cuda.manifest.cuda_version}` : "-" }}
+            </el-descriptions-item>
+            <el-descriptions-item label="预计下载 / 安装占用">
+              {{ cuda.manifest ? `${fmtBytes(cuda.manifest.size)} / ${fmtBytes(cuda.manifest.install_bytes)}` : "-" }}
+            </el-descriptions-item>
+            <el-descriptions-item label="本地组件包缓存">
+              {{ cuda.package_cached ? `已缓存 ${fmtBytes(cuda.cache_bytes)}` : "无（下载后可用于复用/转发）" }}
+            </el-descriptions-item>
+            <el-descriptions-item label="缓存盘可用空间">
+              {{ fmtBytes(cuda.free_bytes) }}
+            </el-descriptions-item>
+          </el-descriptions>
+
+          <div v-if="cuda.task?.active" style="margin-top: 10px">
+            <div class="hint" style="margin-bottom: 4px">
+              {{ cuda.task.state }} · {{ cuda.task.message }} · {{ fmtBytes(cuda.task.bytes) }} /
+              {{ fmtBytes(cuda.task.total) }} · {{ fmtBytes(cuda.task.speed_bps) }}/s
+            </div>
+            <el-progress :percentage="cudaPct" :format="() => `${fmtPct(cudaPct, false)}%`" />
+          </div>
+          <p v-else-if="cuda.task?.message" class="hint">
+            {{ cuda.task.state }}：{{ cuda.task.message }}
+          </p>
+          <p v-if="cuda.note" class="hint">{{ cuda.note }}</p>
+          <p v-if="cuda.consistency_note" class="hint">{{ cuda.consistency_note }}</p>
+
+          <div class="row" style="margin-top: 10px; justify-content: flex-start; gap: 8px">
+            <el-button
+              type="primary"
+              size="small"
+              :disabled="cudaBusy || !cuda.manifest"
+              @click="downloadCuda()"
+            >
+              下载并安装
+            </el-button>
+            <el-button size="small" :disabled="!cudaBusy" @click="cancelCuda">取消</el-button>
+            <el-button
+              size="small"
+              :disabled="!cuda.pending_activation || cuda.runtime_busy"
+              @click="activateCuda"
+            >
+              激活（需推理空闲）
+            </el-button>
+            <el-button
+              size="small"
+              type="danger"
+              plain
+              :disabled="!cuda.installed || cuda.runtime_busy"
+              @click="removeCuda"
+            >
+              移除此设备的 CUDA 组件
+            </el-button>
+            <el-button
+              size="small"
+              :disabled="!cuda.package_cached || cudaBusy"
+              @click="clearCudaCache"
+            >
+              清理组件缓存
+            </el-button>
+          </div>
+          <p class="hint">
+            基础安装包不含 CUDA DLL；只有你点击「下载并安装」才会联网下载。下载后校验 SHA-256
+            并解压到临时目录，逐文件校验、运行时探测通过后才启用；失败自动回滚。
+            推理运行中只下载不激活，不会自动停止模型。
+          </p>
+        </template>
+      </template>
+      <el-alert
+        v-else
+        type="warning"
+        :closable="false"
+        title="正在读取 CUDA 组件状态…"
+      />
     </el-card>
 
     <el-card shadow="never" style="margin-bottom: 16px">

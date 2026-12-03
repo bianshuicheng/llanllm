@@ -249,3 +249,55 @@ export function fmtPct(v: number | null | undefined, ready = false): string {
   if (!ready && p >= 100) p = 99.99;
   return p.toFixed(2);
 }
+
+export interface CudaPackageFile {
+  name: string;
+  size: number;
+  sha256: string;
+}
+
+export interface CudaManifestSummary {
+  id: string;
+  runtime_build: string;
+  cuda_version: string;
+  url: string;
+  size: number;
+  install_bytes: number;
+  files: CudaPackageFile[];
+}
+
+export interface CudaTask {
+  active: boolean;
+  kind: string;
+  component_id?: string | null;
+  bytes: number;
+  total: number;
+  speed_bps: number;
+  state: string;
+  message?: string | null;
+  pending_activation: boolean;
+}
+
+export interface CudaStatus {
+  manifest?: CudaManifestSummary | null;
+  manifest_id?: string | null;
+  installed: boolean;
+  installed_id?: string | null;
+  installed_at?: number | null;
+  package_cached: boolean;
+  cache_bytes: number;
+  free_bytes: number;
+  nvidia_device: boolean;
+  nvidia_name?: string | null;
+  driver_present: boolean;
+  cuda_visible: boolean;
+  runtime_busy: boolean;
+  files_dir: string;
+  note?: string | null;
+  actual_cuda?: boolean;
+  pending_activation?: boolean;
+  consistency_note?: string | null;
+  download_allowed?: boolean;
+  relay_active?: boolean;
+  task?: CudaTask;
+}

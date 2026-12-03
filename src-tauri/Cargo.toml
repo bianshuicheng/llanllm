@@ -41,6 +41,7 @@ aes-gcm = "0.10"
 hkdf = "0.12"
 hmac = "0.12"
 sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 rand = "0.8"
 hex = "0.4"

@@ -1,6 +1,7 @@
 //! 被控端入口：Tauri 应用、命令注册、心跳/控制服务/RPC 看护后台任务。
 
 pub mod ctl_client;
+pub mod cuda;
 pub mod firewall;
 pub mod heartbeat;
 pub mod rpc_runner;
@@ -24,6 +25,8 @@ pub fn run() {
             let db = Db::open(&paths::data_dir().join("agent.db"))?;
             let state = Arc::new(AgentState::load(db)?);
             state.set_app(handle.clone());
+            // CUDA 组件一致性：旧版内置残留仅在哈希完全匹配时复用，否则清理
+            state.cuda.ensure_consistent();
             app.manage(state.clone());
 
             // 读取安装包注入的引导配置，自动完成配对（无需手动输入 PIN）。

@@ -3,6 +3,7 @@ pub mod bootstrap;
 pub mod compute_mode;
 pub mod crypto;
 pub mod db;
+pub mod cuda_component;
 pub mod device;
 pub mod resources;
 pub mod progress;

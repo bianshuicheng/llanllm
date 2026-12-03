@@ -2,8 +2,8 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, listenEvent } from "../../api";
-import { fmtBps, gpuKindLabel } from "../../types";
-import type { BackendDevice, BootstrapToken, DeviceChoice, NodeView, PinInfo } from "../../types";
+import { fmtBps, fmtBytes, fmtPct, gpuKindLabel } from "../../types";
+import type { BackendDevice, BootstrapToken, CudaStatus, DeviceChoice, NodeView, PinInfo } from "../../types";
 
 const nodes = ref<NodeView[]>([]);
 const loading = ref(false);
@@ -236,6 +236,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  stopCudaPoll();
   if (pollTimer) window.clearInterval(pollTimer);
   unlisteners.forEach((u) => u());
   unlisteners = [];
@@ -254,10 +255,21 @@ function vramText(n: NodeView): string {
 // 详情弹窗
 const detail = ref<NodeView | null>(null);
 
+let cudaTimer: number | undefined;
+function stopCudaPoll() {
+  if (cudaTimer) {
+    window.clearInterval(cudaTimer);
+    cudaTimer = undefined;
+  }
+}
+
 function openDetail(n: NodeView) {
   detail.value = n;
   loadDetailGpu(n);
   loadDetailAutostart(n);
+  stopCudaPoll();
+  loadDetailCuda(n);
+  if (n.online) cudaTimer = window.setInterval(() => loadDetailCuda(n), 1500);
 }
 
 // —— 远程自启开关（评审 #8：详情补上「登录 Windows 后自动运行」并回读） ——
@@ -359,6 +371,34 @@ async function loadDetailGpu(n: NodeView) {
 
 async function setDetailGpu(value: string) {
   if (!detail.value) return;
+  if (value === "cuda-missing") {
+    try {
+      await ElMessageBox.confirm(
+        "该节点检测到 NVIDIA 显卡，但 CUDA 组件未安装。
+
+下载后节点可使用 CUDA 后端；也可以先改用可用的 CPU/Vulkan 后端。",
+        "节点 CUDA 组件未安装",
+        {
+          confirmButtonText: "由节点下载",
+          cancelButtonText: "改用可用后端",
+          distinguishCancelAndClose: true,
+          type: "info",
+        },
+      );
+      await nodeCudaDownload();
+    } catch (action) {
+      if (action === "cancel") {
+        try {
+          await api.nodeRequest(detail.value.id, "device.auto", {});
+          ElMessage.info("节点已改用自动选择（CPU/Vulkan 可用后端）");
+          loadDetailGpu(detail.value);
+        } catch (e) {
+          ElMessage.error(String(e));
+        }
+      }
+    }
+    return;
+  }
   try {
     if (value === "auto") {
       await api.nodeRequest(detail.value.id, "device.auto", {});
@@ -391,6 +431,147 @@ function currentDetailDevice(): string {
     : undefined;
   const fallback = m || (!c.adapter ? devs.find((d) => d.backend === c.backend) : undefined);
   return fallback ? `${fallback.backend}:${fallback.index}` : "auto";
+}
+
+// —— 节点 CUDA 可选组件（逐台授权/下载/转发；状态由节点运行时探测） ——
+const detailCuda = ref<CudaStatus | null>(null);
+const detailCudaError = ref("");
+const detailCudaPct = computed(() => {
+  const t = detailCuda.value?.task;
+  if (!t || !t.total) return 0;
+  return Math.min(99.99, (t.bytes / t.total) * 100);
+});
+
+async function loadDetailCuda(n: NodeView) {
+  if (!n.online) {
+    detailCuda.value = null;
+    detailCudaError.value = "节点离线：连接状态未知，无法读取或执行 CUDA 操作";
+    return;
+  }
+  try {
+    detailCuda.value = (await api.nodeRequest(n.id, "cuda.status", {})) as CudaStatus;
+    detailCudaError.value = "";
+  } catch (e) {
+    detailCuda.value = null;
+    const msg = String(e);
+    detailCudaError.value =
+      msg.includes("未知指令") || msg.toLowerCase().includes("unknown")
+        ? "节点版本过旧，不支持 CUDA 组件管理。请先在「更新」中升级该节点到新版。"
+        : `读取节点 CUDA 状态失败：${msg}`;
+  }
+}
+
+async function toggleCudaPermission(v: boolean) {
+  if (!detail.value) return;
+  try {
+    detailCuda.value = (await api.nodeRequest(detail.value.id, "cuda.permission.set", {
+      allowed: v,
+    })) as CudaStatus;
+    ElMessage.success(
+      v ? "已允许该节点下载 CUDA 组件（仅授权，不会自动下载）" : "已禁止下载（进行中的任务会取消并保留断点）",
+    );
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function nodeCudaDownload() {
+  if (!detail.value || !detailCuda.value?.manifest) return;
+  const m = detailCuda.value.manifest;
+  try {
+    await ElMessageBox.confirm(
+      `由节点「${detail.value.hostname}」自行下载 CUDA 组件：
+` +
+        `预计下载 ${fmtBytes(m.size)}，安装占用约 ${fmtBytes(m.install_bytes)}。
+` +
+        (detailCuda.value.download_allowed
+          ? "该节点已授权下载。"
+          : "该节点尚未授权下载，请先打开「允许下载 CUDA」。") +
+        "
+
+只有这次点击会触发下载，不会自动重试。",
+      "节点下载并安装 CUDA",
+      { confirmButtonText: "开始下载", cancelButtonText: "取消", type: "warning" },
+    );
+  } catch {
+    return;
+  }
+  try {
+    await api.nodeRequest(detail.value.id, "cuda.download", { component_id: m.id });
+    ElMessage.success("节点已开始下载（可关闭此窗口，任务在节点后台继续）");
+    loadDetailCuda(detail.value);
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function relayCudaToNode() {
+  if (!detail.value) return;
+  try {
+    await ElMessageBox.confirm(
+      `由主控下载并转发给节点「${detail.value.hostname}」？
+
+` +
+        "适用于节点无法访问下载源的内网环境。主控会先校验组件包，再经加密控制通道分块传输；" +
+        "节点会重新计算 SHA-256 并做运行时探测。传输同样需要目标节点的下载许可。",
+      "主控代下并转发",
+      { confirmButtonText: "开始", cancelButtonText: "取消", type: "warning" },
+    );
+    const msg = await api.cudaRelayToNode(detail.value.id);
+    ElMessage.success(msg);
+    loadDetailCuda(detail.value);
+  } catch (e) {
+    if (String(e) !== "cancel" && String(e) !== "close") ElMessage.error(String(e));
+  }
+}
+
+async function cancelNodeCuda() {
+  if (!detail.value) return;
+  try {
+    const r = (await api.nodeRequest(detail.value.id, "cuda.cancel", {})) as { message?: string };
+    ElMessage.success(r.message || "已请求取消");
+    loadDetailCuda(detail.value);
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function activateNodeCuda() {
+  if (!detail.value) return;
+  try {
+    const r = (await api.nodeRequest(detail.value.id, "cuda.activate", {})) as { message?: string };
+    ElMessage.success(r.message || "已激活");
+    loadDetailCuda(detail.value);
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function removeNodeCuda() {
+  if (!detail.value) return;
+  try {
+    await ElMessageBox.confirm(
+      `移除节点「${detail.value.hostname}」上的 CUDA 组件文件？CPU/Vulkan 推理不受影响，组件包缓存保留。`,
+      "移除节点 CUDA 组件",
+      { type: "warning", confirmButtonText: "移除", cancelButtonText: "取消" },
+    );
+    const r = (await api.nodeRequest(detail.value.id, "cuda.remove", {})) as { message?: string };
+    ElMessage.success(r.message || "已移除");
+    loadDetailCuda(detail.value);
+  } catch (e) {
+    if (String(e) !== "cancel" && String(e) !== "close") ElMessage.error(String(e));
+  }
+}
+
+async function restartNodeRpc() {
+  if (!detail.value) return;
+  try {
+    await api.nodeRequest(detail.value.id, "rpc.restart", {});
+    ElMessage.success("节点 rpc-server 已重启，CUDA 组件将在此后生效");
+    loadDetailCuda(detail.value);
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
 }
 
 // —— 诊断结论摘要（评审 #10：先给原因与下一步，原始 JSON 可展开） ——
@@ -454,7 +635,10 @@ async function pullDiag(n: NodeView) {
 const detailOpen = computed({
   get: () => !!detail.value,
   set: (v: boolean) => {
-    if (!v) detail.value = null;
+    if (!v) {
+      stopCudaPoll();
+      detail.value = null;
+    }
   },
 });
 
@@ -703,6 +887,11 @@ function gpuMemText(n: NodeView): string {
         >
           <el-option label="自动（专用显存优先，CUDA 优先）" value="auto" />
           <el-option
+            v-if="detailCuda?.nvidia_device && !detailCuda?.installed"
+            label="CUDA（节点未安装组件，选择后可下载）"
+            value="cuda-missing"
+          />
+          <el-option
             v-for="d in detailGpu?.devices || []"
             :key="`${d.backend}:${d.index}`"
             :label="`${d.backend}#${d.index} · ${d.name}${d.vram_mb ? `（${d.vram_mb} MiB）` : ''}`"
@@ -720,6 +909,142 @@ function gpuMemText(n: NodeView): string {
         :title="`设备设置待确认：${detailGpu.choice.pending_reason}`"
         style="margin-top: 8px"
       />
+      <el-card shadow="never" style="margin-top: 12px">
+        <template #header>
+          <div style="display: flex; justify-content: space-between; align-items: center">
+            <span>CUDA 组件（可选，逐节点独立管理）</span>
+            <el-tag v-if="detailCuda?.installed" type="success" size="small">组件已安装</el-tag>
+            <el-tag v-else type="info" size="small">未安装</el-tag>
+          </div>
+        </template>
+        <el-alert
+          v-if="detailCudaError"
+          :type="detail.online ? 'error' : 'info'"
+          :closable="false"
+          :title="detailCudaError"
+        />
+        <template v-else-if="detailCuda">
+          <el-alert
+            v-if="!detailCuda.nvidia_device"
+            type="info"
+            :closable="false"
+            title="该节点未检测到 NVIDIA 显卡：不需要 CUDA 组件，CPU/Vulkan 可正常参与推理。"
+          />
+          <template v-else>
+            <div
+              style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px"
+            >
+              <span class="hint">允许下载 CUDA（仅授予许可，不会自动下载；关闭会取消进行中的任务）</span>
+              <el-switch
+                :model-value="!!detailCuda.download_allowed"
+                :disabled="!detail.online"
+                @change="(v: boolean) => toggleCudaPermission(v)"
+              />
+            </div>
+            <el-descriptions :column="2" size="small" border>
+              <el-descriptions-item label="已授权下载">
+                <el-tag :type="detailCuda.download_allowed ? 'success' : 'info'" size="small">
+                  {{ detailCuda.download_allowed ? "已授权" : "未授权" }}
+                </el-tag>
+              </el-descriptions-item>
+              <el-descriptions-item label="组件已安装">
+                <el-tag :type="detailCuda.installed ? 'success' : 'info'" size="small">
+                  {{ detailCuda.installed ? detailCuda.installed_id || "已安装" : "未安装" }}
+                </el-tag>
+              </el-descriptions-item>
+              <el-descriptions-item label="驱动及设备可用">
+                <el-tag :type="detailCuda.driver_present ? 'success' : 'warning'" size="small">
+                  {{ detailCuda.driver_present ? "驱动已就绪" : "未检测到驱动（不安装驱动）" }}
+                </el-tag>
+              </el-descriptions-item>
+              <el-descriptions-item label="本次实际使用 CUDA">
+                <el-tag :type="detailCuda.actual_cuda ? 'success' : 'info'" size="small">
+                  {{ detailCuda.actual_cuda ? "是" : "否（当前 CPU/Vulkan）" }}
+                </el-tag>
+              </el-descriptions-item>
+              <el-descriptions-item label="NVIDIA 设备">
+                {{ detailCuda.nvidia_name || "-" }}
+              </el-descriptions-item>
+              <el-descriptions-item label="组件版本">
+                {{ detailCuda.manifest ? `${detailCuda.manifest.id} · CUDA ${detailCuda.manifest.cuda_version}` : "-" }}
+              </el-descriptions-item>
+              <el-descriptions-item label="预计下载 / 安装占用">
+                {{ detailCuda.manifest ? `${fmtBytes(detailCuda.manifest.size)} / ${fmtBytes(detailCuda.manifest.install_bytes)}` : "-" }}
+              </el-descriptions-item>
+              <el-descriptions-item label="节点缓存 / 磁盘可用">
+                {{ detailCuda.package_cached ? fmtBytes(detailCuda.cache_bytes) : "无缓存" }} /
+                {{ fmtBytes(detailCuda.free_bytes) }}
+              </el-descriptions-item>
+            </el-descriptions>
+
+            <div v-if="detailCuda.task?.active" style="margin-top: 8px">
+              <div class="hint" style="margin-bottom: 4px">
+                {{ detailCuda.task.state }} · {{ detailCuda.task.message }} ·
+                {{ fmtBytes(detailCuda.task.bytes) }} / {{ fmtBytes(detailCuda.task.total) }} ·
+                {{ fmtBytes(detailCuda.task.speed_bps) }}/s
+              </div>
+              <el-progress
+                :percentage="detailCudaPct"
+                :format="() => `${fmtPct(detailCudaPct, false)}%`"
+              />
+            </div>
+            <p v-else-if="detailCuda.task?.message" class="hint">
+              {{ detailCuda.task.state }}：{{ detailCuda.task.message }}
+            </p>
+            <p v-if="detailCuda.note" class="hint">{{ detailCuda.note }}</p>
+
+            <div style="margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap">
+              <el-button
+                size="small"
+                type="primary"
+                :disabled="!detail.online || !detailCuda.download_allowed || !!detailCuda.task?.active"
+                @click="nodeCudaDownload"
+              >
+                节点下载并安装
+              </el-button>
+              <el-button
+                size="small"
+                :disabled="!detail.online || !detailCuda.download_allowed || !!detailCuda.task?.active"
+                @click="relayCudaToNode"
+              >
+                主控代下并转发
+              </el-button>
+              <el-button
+                size="small"
+                :disabled="!detail.online || !detailCuda.task?.active"
+                @click="cancelNodeCuda"
+              >
+                取消
+              </el-button>
+              <el-button
+                size="small"
+                :disabled="!detail.online || !detailCuda.pending_activation || detailCuda.runtime_busy"
+                @click="activateNodeCuda"
+              >
+                激活（需节点空闲）
+              </el-button>
+              <el-button
+                size="small"
+                type="danger"
+                plain
+                :disabled="!detail.online || !detailCuda.installed || detailCuda.runtime_busy"
+                @click="removeNodeCuda"
+              >
+                移除此节点的 CUDA
+              </el-button>
+              <el-button size="small" :disabled="!detail.online" @click="restartNodeRpc">
+                重启节点 RPC
+              </el-button>
+            </div>
+            <p class="hint">
+              下载完成 ≠ CUDA 可用：节点会校验 SHA-256、解压并做运行时探测；探测通过才算安装成功。
+              推理运行中只下载不激活，避免中断模型。
+            </p>
+          </template>
+        </template>
+        <div v-else class="hint">正在读取节点 CUDA 状态…</div>
+      </el-card>
+
       <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap">
         <el-button
           size="small"

@@ -17,6 +17,8 @@ pub struct AgentState {
     pub id: String,
     pub gpu: GpuInfo,
     pub rpc: std::sync::Arc<RpcRunner>,
+    /// CUDA 可选组件（许可/下载/转发/安装状态）
+    pub cuda: std::sync::Arc<crate::agent::cuda::AgentCuda>,
     node_key: Mutex<Option<[u8; 32]>>,
     master_id: Mutex<Option<String>>,
     master_name: Mutex<Option<String>>,
@@ -198,12 +200,17 @@ impl AgentState {
             .unwrap_or(crate::common::protocol::CONTROL_PORT);
         let addr_hint = manual_ip.map(|ip| (ip, manual_port));
         let conn_log_path = paths::data_dir().join("agent-connection.log");
+        let cuda_allowed = db
+            .get_setting("cuda_download_allowed")
+            .map(|s| s == "true")
+            .unwrap_or(false);
 
         Ok(AgentState {
             db,
             id,
             gpu: crate::common::sysinfo::gpu_info(),
             rpc: std::sync::Arc::new(RpcRunner::new()),
+            cuda: std::sync::Arc::new(crate::agent::cuda::AgentCuda::new(cuda_allowed)),
             node_key: Mutex::new(node_key),
             master_id: Mutex::new(master_id),
             master_name: Mutex::new(master_name),
@@ -770,6 +777,7 @@ impl AgentState {
             "last_presence_s_ago": self.last_presence_ago_s(),
             "broadcast_targets": broadcast_json,
             "conn_log_path": self.conn_log_path(),
+            "cuda": self.cuda.status_json(self),
             "rpc_running": rpc_running,
             "rpc_pid": rpc_pid,
             "rpc_uptime_s": rpc_uptime,

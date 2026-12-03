@@ -442,6 +442,20 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
             Ok(()) => CtlResponse::ok(id, serde_json::json!({"stopped": true})),
             Err(e) => CtlResponse::err(id, 500, e),
         },
+        "rpc.restart" => {
+            // CUDA 组件安装/移除后由主控触发，使 rpc-server 重新加载后端
+            let port = state.rpc_port_setting();
+            let _ = state.rpc.stop();
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let choice = state.device_choice();
+            match state.rpc.ensure_running(port, &choice, state.compute_mode()) {
+                Ok(_) => {
+                    state.push_ui_log("rpc-server 已重启（CUDA 组件变更后生效）".into());
+                    CtlResponse::ok(id, serde_json::json!({"restarted": true, "port": port}))
+                }
+                Err(e) => CtlResponse::err(id, 500, e),
+            }
+        }
         // 主控启动推理前调用：返回主控应拨号的本机地址与会话对端信息。
         // 主控优先使用真实连接 IP，避免心跳里多网卡 IP 顺序不稳定导致连错网卡。
         "rpc.targets" => {
@@ -679,6 +693,67 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
                 st.emit_state();
             });
             CtlResponse::ok(id, serde_json::json!({"choice": choice}))
+        }
+        // —— CUDA 可选组件（仅已认证主控可调用；下载必须用户明确触发） ——
+        "cuda.status" => CtlResponse::ok(id, state.cuda.status_json(state)),
+        "cuda.permission.set" => {
+            let Some(allowed) = req.params.get("allowed").and_then(|v| v.as_bool()) else {
+                return CtlResponse::err(id, 400, "缺少 allowed");
+            };
+            state.cuda.set_allowed(state, allowed);
+            CtlResponse::ok(id, state.cuda.status_json(state))
+        }
+        "cuda.download" => {
+            let want = req
+                .params
+                .get("component_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match state.cuda.start_download(state, Some(want)) {
+                Ok(msg) => CtlResponse::ok(id, serde_json::json!({"started": true, "message": msg})),
+                Err(e) => CtlResponse::err(id, 409, e),
+            }
+        }
+        "cuda.cancel" => CtlResponse::ok(
+            id,
+            serde_json::json!({"message": state.cuda.cancel(state)}),
+        ),
+        "cuda.activate" => match state.cuda.activate(state) {
+            Ok(msg) => CtlResponse::ok(id, serde_json::json!({"message": msg})),
+            Err(e) => CtlResponse::err(id, 409, e),
+        },
+        "cuda.remove" => match state.cuda.remove(state) {
+            Ok(msg) => CtlResponse::ok(id, serde_json::json!({"message": msg})),
+            Err(e) => CtlResponse::err(id, 409, e),
+        },
+        "cuda.relay.begin" => {
+            let component_id = req
+                .params
+                .get("component_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let size = req.params.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            match state.cuda.relay_begin(state, component_id, size) {
+                Ok(v) => CtlResponse::ok(id, v),
+                Err(e) => CtlResponse::err(id, 409, e),
+            }
+        }
+        "cuda.relay.chunk" => {
+            let Some(data) = req.params.get("data").and_then(|v| v.as_str()) else {
+                return CtlResponse::err(id, 400, "缺少 data");
+            };
+            match state.cuda.relay_chunk(state, data) {
+                Ok(written) => CtlResponse::ok(id, serde_json::json!({"written": written})),
+                Err(e) => CtlResponse::err(id, 500, e),
+            }
+        }
+        "cuda.relay.commit" => match state.cuda.relay_commit(state) {
+            Ok(v) => CtlResponse::ok(id, v),
+            Err(e) => CtlResponse::err(id, 500, e),
+        },
+        "cuda.relay.abort" => {
+            state.cuda.abort_relay("主控中止了转发（断点保留）");
+            CtlResponse::ok(id, serde_json::json!({"aborted": true}))
         }
         // —— 被控端更新：主控分块推送安装包（走本加密通道，每块 ≤512KB） ——
         "update.begin" => {

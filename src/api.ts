@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentStatusView,
   BootstrapToken,
+  CudaStatus,
   DeviceList,
   LlamaStatus,
   MasterInfo,
@@ -92,6 +93,13 @@ export const api = {
   clearAgentMasterAddr: () => invoke<string>("clear_agent_master_addr"),
   openAgentLogDir: () => invoke<void>("open_agent_log_dir"),
   agentDiag: () => invoke<Record<string, unknown>>("agent_diag"),
+  cudaLocalStatus: () => invoke<CudaStatus>("cuda_local_status"),
+  cudaLocalDownload: () => invoke<string>("cuda_local_download"),
+  cudaLocalCancel: () => invoke<string>("cuda_local_cancel"),
+  cudaLocalActivate: () => invoke<string>("cuda_local_activate"),
+  cudaLocalRemove: () => invoke<string>("cuda_local_remove"),
+  cudaLocalClearCache: () => invoke<string>("cuda_local_clear_cache"),
+  cudaRelayToNode: (nodeId: string) => invoke<string>("cuda_relay_to_node", { nodeId }),
 
   // —— HF 下载 ——
   hfListFiles: (repoId: string) =>

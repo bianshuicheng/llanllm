@@ -1,6 +1,7 @@
 //! 主控端入口：Tauri 应用、命令注册、后台任务。
 
 pub mod ctl_server;
+pub mod cuda;
 pub mod discovery;
 pub mod export;
 pub mod hf;
@@ -31,6 +32,8 @@ pub fn run() {
             let db_path = paths::data_dir().join("master.db");
             let db = Db::open(&db_path)?;
             let state = Arc::new(AppState::new(db));
+            // CUDA 组件一致性：v0.1.15/16 残留若与当前清单逐文件一致则复用，否则清理
+            state.cuda.ensure_consistent();
 
             // 启动时把 DB 里的已配对节点读进内存（标记离线，等心跳）
             {
@@ -141,6 +144,13 @@ pub fn run() {
             set_auto_adapt,
             set_llama_locks,
             master_gpu_devices,
+            cuda::cuda_local_status,
+            cuda::cuda_local_download,
+            cuda::cuda_local_cancel,
+            cuda::cuda_local_activate,
+            cuda::cuda_local_remove,
+            cuda::cuda_local_clear_cache,
+            cuda::cuda_relay_to_node,
             set_compute_mode,
             get_mcp_config,
             set_mcp_config,
@@ -414,12 +424,20 @@ pub fn open_dir(path: String) -> Result<(), String> {
 
 /// `llama-server --list-devices` 解析（CUDA/Vulkan/SYCL/CPU）。
 /// 带结果缓存（60s TTL），避免设置页轮询时反复枚举。
+static MASTER_DEVICE_CACHE: std::sync::Mutex<
+    Option<(std::time::Instant, Vec<crate::common::device::BackendDevice>)>,
+> = std::sync::Mutex::new(None);
+
+/// CUDA 组件安装/移除后立即让设备枚举缓存失效。
+pub fn invalidate_device_cache() {
+    if let Ok(mut g) = MASTER_DEVICE_CACHE.lock() {
+        *g = None;
+    }
+}
+
 fn llama_devices() -> Vec<crate::common::device::BackendDevice> {
     use crate::common::device::BackendDevice;
-    use std::sync::Mutex as StdMutex;
-    use std::time::Instant;
-    static CACHE: StdMutex<Option<(Instant, Vec<BackendDevice>)>> = StdMutex::new(None);
-    if let Ok(guard) = CACHE.lock() {
+    if let Ok(guard) = MASTER_DEVICE_CACHE.lock() {
         if let Some((t, v)) = guard.as_ref() {
             if t.elapsed().as_secs() < 60 {
                 return v.clone();
@@ -447,8 +465,8 @@ fn llama_devices() -> Vec<crate::common::device::BackendDevice> {
             }
         }
     }
-    if let Ok(mut guard) = CACHE.lock() {
-        *guard = Some((Instant::now(), devs.clone()));
+    if let Ok(mut guard) = MASTER_DEVICE_CACHE.lock() {
+        *guard = Some((std::time::Instant::now(), devs.clone()));
     }
     devs
 }

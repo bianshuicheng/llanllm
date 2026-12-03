@@ -215,6 +215,8 @@ pub struct AppState {
     pub llama_retry: Mutex<Option<RetryState>>,
     /// 同条件成功记录
     pub last_success: Mutex<Option<SuccessRecord>>,
+    /// CUDA 可选组件管理（本机 + 逐节点转发）
+    pub cuda: Arc<crate::master::cuda::CudaManager>,
     pub models_dir_override: Mutex<Option<PathBuf>>,
     pub hf: Arc<crate::master::hf::HfState>,
 }
@@ -245,6 +247,7 @@ impl AppState {
             llama_plan_history: Mutex::new(Vec::new()),
             llama_retry: Mutex::new(None),
             last_success: Mutex::new(None),
+            cuda: Arc::new(crate::master::cuda::CudaManager::new()),
             models_dir_override: Mutex::new(models_dir.map(PathBuf::from)),
             hf: Arc::new(crate::master::hf::HfState::new()),
         }
