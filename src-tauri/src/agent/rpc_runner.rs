@@ -212,7 +212,14 @@ impl RpcRunner {
                 None,
             );
             let picked = resolved.device.clone();
-            match choice.backend.as_deref() {
+            // 以「实际解析到的设备」为准：锁定 CUDA 但本机 CUDA 不可用时，
+            // resolve_choice 会把同一张卡降级到 Vulkan，此时必须用 Vulkan 的环境变量，
+            // 否则会把唯一可用的后端也隐藏掉。
+            let backend = picked
+                .as_ref()
+                .map(|d| d.backend.clone())
+                .or_else(|| choice.backend.clone());
+            match backend.as_deref() {
                 Some("CUDA") => {
                     cmd.env("GGML_DISABLE_VULKAN", "1");
                     cmd.env("GGML_VK_VISIBLE_DEVICES", "");
