@@ -11,7 +11,8 @@ pub fn fmt_pct(v: Option<f64>, ready: bool) -> String {
         Some(x) if !x.is_finite() => "等待上报".to_string(),
         Some(x) => {
             let mut p = x.clamp(0.0, 100.0);
-            if !ready && p >= 100.0 {
+            // 两位小数舍入也不允许提前出现 100.00
+            if !ready && p > 99.99 {
                 p = 99.99;
             }
             format!("{p:.2}")
@@ -22,7 +23,7 @@ pub fn fmt_pct(v: Option<f64>, ready: bool) -> String {
 /// 进度条数值：非有限/未知返回 None（前端 `el-progress` 用 0 但文字显示等待上报）
 pub fn pct_value(v: Option<f64>, ready: bool) -> Option<f64> {
     let x = v.filter(|x| x.is_finite())?.clamp(0.0, 100.0);
-    Some(if !ready && x >= 100.0 { 99.99 } else { x })
+    Some(if !ready && x > 99.99 { 99.99 } else { x })
 }
 
 #[cfg(test)]

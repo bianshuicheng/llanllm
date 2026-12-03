@@ -38,9 +38,7 @@ pub fn read_meta(path: &std::path::Path) -> Option<GgufMeta> {
 
     let mut meta = GgufMeta { n_tensors, ..Default::default() };
     for _ in 0..n_kv.min(4096) {
-        if read_string(&mut r).is_err() {
-            return Some(meta);
-        }
+        // 每个 KV：key 字符串 → 类型 → 值（不存在额外的前缀字符串）
         let key = match read_string(&mut r) {
             Ok(k) => k,
             Err(_) => return Some(meta),

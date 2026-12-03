@@ -99,6 +99,15 @@ pub struct DeviceResolution {
     pub alternatives: Vec<BackendDevice>,
 }
 
+/// 同一物理适配器：LUID 可用时以 LUID 为准（同名双卡区分），否则名称+专用显存。
+fn same_adapter(a: &AdapterId, b: &AdapterId) -> bool {
+    if !a.luid.is_empty() && !b.luid.is_empty() {
+        a.luid.eq_ignore_ascii_case(&b.luid)
+    } else {
+        a.norm_name() == b.norm_name() && a.dedicated_mb == b.dedicated_mb
+    }
+}
+
 fn normalize_name(s: &str) -> String {
     s.to_lowercase()
         .replace(['(', ')', ' ', '-', '_', '\t'], "")
@@ -415,7 +424,13 @@ pub fn resolve_choice(
             // 先按「后端偏好 + 适配器」精确匹配，再允许同一物理卡换后端
             let candidates: Vec<&BackendDevice> = devices
                 .iter()
-                .filter(|d| d.is_gpu() && match_adapter(d, adapters).as_ref().map(|a| a.norm_name() == want.norm_name()).unwrap_or(false))
+                .filter(|d| {
+                    d.is_gpu()
+                        && match_adapter(d, adapters)
+                            .as_ref()
+                            .map(|a| same_adapter(a, want))
+                            .unwrap_or(false)
+                })
                 .collect();
             let preferred = candidates.iter().find(|d| {
                 choice.backend.as_deref().map(|b| d.backend == b).unwrap_or(true)
@@ -503,6 +518,12 @@ pub fn resolve_choice(
     let note = if !enough {
         Some(format!(
             "自动选择：可用显存可能不足以容纳全部 GPU 层（约需 {need_vram_mb} MiB）。加载阶段若显存不足会自动降低层数重试，或手动降低层数/上下文。"
+        ))
+    } else if a.as_ref().map(|x| x.kind() == "integrated").unwrap_or(false)
+        && need_vram_mb > a.as_ref().map(|x| x.dedicated_mb).unwrap_or(0)
+    {
+        Some(format!(
+            "自动选择：独显可用显存不足（约需 {need_vram_mb} MiB），已使用核显共享内存；实际可用量受系统内存与其他程序影响。"
         ))
     } else {
         None
