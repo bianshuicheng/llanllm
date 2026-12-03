@@ -834,8 +834,6 @@ pub fn probe_runtime(runtime_dir: &Path) -> Result<ProbeResult, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
-
     fn tmp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "llan-cuda-{name}-{}-{}",

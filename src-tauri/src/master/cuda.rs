@@ -131,7 +131,7 @@ impl CudaManager {
                 }
                 st
             })
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|| {
                 let mut st = CudaComponentStatus::default();
                 st.note = Some("未找到 llama.cpp 运行时目录".into());
                 st
