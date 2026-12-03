@@ -723,6 +723,29 @@ impl AgentState {
         let live = self.gpu_live.lock().unwrap().clone();
         let m = self.metrics.lock().unwrap().snapshot();
         let backend = self.rpc.backend_summary();
+        // 大数组先构建：避免 json! 宏嵌套过深触发 recursion limit
+        let addr_hint_json = self
+            .addr_hint()
+            .map(|(ip, p)| serde_json::json!({"ip": ip, "port": p}));
+        let discovered_json: Vec<serde_json::Value> = self
+            .discovered
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, (ip, p))| serde_json::json!({"master_id": id, "ip": ip, "port": p}))
+            .collect();
+        let candidates_json: Vec<serde_json::Value> = self
+            .master_candidates()
+            .iter()
+            .map(|c| {
+                serde_json::json!({"ip": c.ip, "port": c.port, "source": c.source, "failures": c.failures})
+            })
+            .collect();
+        let last_err_json = self.last_conn_error.lock().unwrap().clone();
+        let broadcast_json: Vec<String> = crate::common::sysinfo::broadcast_targets()
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
         serde_json::json!({
             "id": self.id,
             "hostname": crate::common::sysinfo::hostname(),
@@ -748,12 +771,12 @@ impl AgentState {
             "master_name": self.master_name(),
             "master_ip": self.master_ip(),
             "ctl_connected": self.ctl_connected.load(Ordering::Relaxed),
-            "addr_hint": self.addr_hint().map(|(ip, p)| serde_json::json!({"ip": ip, "port": p})),
-            "discovered_masters": self.discovered.lock().unwrap().iter().map(|(id, (ip, p))| serde_json::json!({"master_id": id, "ip": ip, "port": p})).collect::<Vec<_>>(),
-            "master_candidates": self.master_candidates().iter().map(|c| serde_json::json!({"ip": c.ip, "port": c.port, "source": c.source, "failures": c.failures})).collect::<Vec<_>>(),
-            "last_conn_error": self.last_conn_error.lock().unwrap().clone(),
+            "addr_hint": addr_hint_json,
+            "discovered_masters": discovered_json,
+            "master_candidates": candidates_json,
+            "last_conn_error": last_err_json,
             "last_presence_s_ago": self.last_presence_ago_s(),
-            "broadcast_targets": crate::common::sysinfo::broadcast_targets().iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "broadcast_targets": broadcast_json,
             "conn_log_path": self.conn_log_path(),
             "rpc_running": rpc_running,
             "rpc_pid": rpc_pid,
@@ -774,6 +797,36 @@ impl AgentState {
     /// 完整诊断包（主控「拉取诊断」用）：rpc 全量日志 + 系统/GPU/后端信息
     pub fn diag_json(&self) -> serde_json::Value {
         let runtime = crate::common::paths::runtime_dir();
+        let discovered_json: Vec<serde_json::Value> = self
+            .discovered
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, (ip, p))| serde_json::json!({"master_id": id, "ip": ip, "port": p}))
+            .collect();
+        let candidates_json: Vec<serde_json::Value> = self
+            .master_candidates()
+            .iter()
+            .map(|c| {
+                serde_json::json!({"ip": c.ip, "port": c.port, "source": c.source, "failures": c.failures})
+            })
+            .collect();
+        let broadcast_json: Vec<String> = crate::common::sysinfo::broadcast_targets()
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        let connection = serde_json::json!({
+            "ctl_connected": self.ctl_connected.load(Ordering::Relaxed),
+            "addr_hint": self.addr_hint().map(|(ip, p)| serde_json::json!({"ip": ip, "port": p})),
+            "discovered_masters": discovered_json,
+            "master_candidates": candidates_json,
+            "last_conn_error": self.last_conn_error.lock().unwrap().clone(),
+            "last_presence_s_ago": self.last_presence_ago_s(),
+            "local_ips": crate::common::sysinfo::local_ips(),
+            "broadcast_targets": broadcast_json,
+            "hint": self.addr_hint(),
+        });
+        let connection_logs = tail_lines(&self.conn_log_path, 300);
         serde_json::json!({
             "version": crate::common::sysinfo::app_version(),
             "hostname": crate::common::sysinfo::hostname(),
@@ -790,18 +843,8 @@ impl AgentState {
             "rpc_running": self.rpc.status().0,
             "rpc_logs": self.rpc.tail_logs(300),
             "ui_logs": self.ui_logs.lock().unwrap().clone(),
-            "connection": {
-                "ctl_connected": self.ctl_connected.load(Ordering::Relaxed),
-                "addr_hint": self.addr_hint().map(|(ip, p)| serde_json::json!({"ip": ip, "port": p})),
-                "discovered_masters": self.discovered.lock().unwrap().iter().map(|(id, (ip, p))| serde_json::json!({"master_id": id, "ip": ip, "port": p})).collect::<Vec<_>>(),
-                "master_candidates": self.master_candidates().iter().map(|c| serde_json::json!({"ip": c.ip, "port": c.port, "source": c.source, "failures": c.failures})).collect::<Vec<_>>(),
-                "last_conn_error": self.last_conn_error.lock().unwrap().clone(),
-                "last_presence_s_ago": self.last_presence_ago_s(),
-                "local_ips": crate::common::sysinfo::local_ips(),
-                "broadcast_targets": crate::common::sysinfo::broadcast_targets().iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-                "hint": self.addr_hint(),
-            },
-            "connection_logs": tail_lines(&self.conn_log_path, 300),
+            "connection": connection,
+            "connection_logs": connection_logs,
         })
     }
 }
