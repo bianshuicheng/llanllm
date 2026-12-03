@@ -116,6 +116,9 @@ cargo test --manifest-path src-tauri/Cargo.toml --features master --test exporte
 
 ## 5. 运行时修复（CUDA）
 
+> v0.2.0 起 CUDA 已移出基础包，改为可选组件；本节保留 v0.1.15 的修复记录。
+
+
 | 项 | 内容 | 状态 |
 |---|---|---|
 | 根因 | `ggml-cuda.dll` 动态导入 `cublas64_13.dll` / `cublasLt64_13.dll`，cuda-13.5 包不含 | [真实硬件]（补齐后同一机器枚举出 CUDA0） |
@@ -183,3 +186,91 @@ cargo test --manifest-path src-tauri/Cargo.toml --features master --test exporte
 
 **CI**：run [47067707062](https://github.com/bianshuicheng/llanllm/actions/runs/47067707062)
 （master 69 / agent 64 passed，`vite build` 成功）。
+
+## 8. CUDA 可选组件（v0.2.0）
+
+### 8.1 包体积（实际构建产物）
+
+| 产物 | v0.1.15 对照 | v0.2.0 | 变化 |
+|---|---|---|---|
+| 主控安装包 | 1138.90 MiB（1,194,230,559 B） | **87.37 MiB（91,611,521 B）** | −92.3% |
+| 被控模板 / 导出的被控安装包 | 561.33 MiB | **43.36 MiB（45,469,173 B）** | −92.3% |
+| 独立 CUDA 组件包 | 无（内置，约 2×426MB 压缩） | **551.52 MiB（578,303,126 B）** | 按需下载 |
+| 组件清单 | 无 | 875 B | HTTPS/大小/哈希/文件列表 |
+
+发布：[v0.2.0](https://github.com/bianshuicheng/llanllm/releases/tag/v0.2.0)。主控安装包内嵌同版本被控模板；
+导出被控安装包 = 模板 + 注入配置尾，不读取主控 runtime 下的任何 DLL（`export.rs` 仅读
+`agent-installer.exe`），因此「主控装没装 CUDA」导出的基础包一致 [代码审查]。
+
+### 8.2 基础包零 CUDA 验证
+
+- CI 运行时目录断言：`runtime-master` / `runtime-agent` 不含 `ggml-cuda*` / `cublas*` / `cudart*`；
+  两个运行时都含 `cuda-manifest.json`、Vulkan 后端与被控探测用 `llama-server.exe`。
+- CI 安装器内容检查（7z 列出 NSIS 文件表）：主控安装包与被控安装包均无 CUDA 专属 DLL。
+- E2E 真实静默安装（release run 47081095784，10.62s）：安装目录 `runtime` 中
+  `ggml-rpc-server.exe` / `llama-server.exe` / `cuda-manifest.json` 在位，
+  `ggml-cuda.dll`、`cublas64_13.dll`、`cublasLt64_13.dll`、`cudart64_13.dll` 均不存在；
+  直接运行安装目录里的 `llama-server --list-devices` 退出码 0（无 CUDA 组件也能启动）。
+- 真实硬件（RTX 5070 Laptop + AMD 610M）基础运行时枚举：
+  `Vulkan0: NVIDIA GeForce RTX 5070 Laptop GPU`、`Vulkan1: AMD Radeon(TM) 610M`，无 CUDA 行。
+- 基础 Vulkan 推理（同一模型）：`using device Vulkan0`、`offloaded 43/43 layers`、
+  生成 10.44 tok/s；证明断网/无组件时 CPU/Vulkan 路径可用 [真实硬件]。
+
+### 8.3 组件包与清单验证
+
+- 发布资产 SHA-256 = 清单 `sha256` = `a384fc23356108ff9e379ee2f82962eec08116acef06fa6abb243e061b5dcf6a`。
+- zip 内容恰好 3 个文件，大小/哈希与清单逐项一致：
+  `cublas64_13.dll` 55,212,656 B、`cublasLt64_13.dll` 499,102,832 B、`ggml-cuda.dll` 167,821,824 B。
+- v0.1.15/16 内置的同名文件哈希与当前清单完全一致 [真实文件]；代码在启动时仅当逐文件哈希一致才复用
+  （adopt），否则清理。单元测试 `adopts_matching_legacy_files_and_drops_corrupt_ones` 覆盖复用与损坏清理。
+- 清单校验拒绝 runtime_build/平台/HTTPS/文件名/哈希格式不符：`manifest_validation_rejects_bad_build_and_paths`。
+
+### 8.4 真实硬件：基础后端 → 安装组件 → CUDA
+
+用发布清单中的 3 个文件组装运行时（模拟组件激活），同一模型、同一机器：
+
+| 阶段 | 实际设备 | 层分配 | 生成速度 |
+|---|---|---|---|
+| 基础包（无 CUDA DLL） | Vulkan0 RTX 5070 | 43/43 | 10.44 tok/s |
+| 放入组件文件后 | CUDA0 RTX 5070 | 43/43 | **68.86 tok/s**（6.6×） |
+
+证据行：`using device CUDA0`、`skipping device Vulkan0 ... already using CUDA0`、
+`load_tensors: CUDA0 model buffer size = 2868.05 MiB`；GPU 显存约 4.5GB。
+说明：这是 CLI 级真实硬件验证；安装器 UI 的点击流程未在本机安装新版验证 [待验证]。
+
+### 8.5 按需下载约束与流程
+
+- 触发审计：`start_local_download` 只被 `cuda_local_download` 命令调用；
+  `start_download` 只被节点控制指令 `cuda.download` 调用；启动/检测/节点上线/自动选卡/升级路径均无调用
+  （grep 结果已核对）[代码审查]。
+- 主控本机：设置页检测到 NVIDIA 才显示下载卡；下载前确认显示预计下载/安装占用/目标设备；
+  未点按钮不联网；下载缓存与是否安装相互独立。
+- 节点：`允许下载 CUDA` 只是许可（节点 DB 持久化）；关闭许可取消任务并保留 `.part`，
+  不卸载已安装组件、不中断推理；`cuda.relay.begin/chunk/commit` 同样检查许可。
+- 下载：HTTPS + Range 续传 + `.part` + 整包/逐文件 SHA-256 + 磁盘峰值检查 + 取消/重试；
+  zip 解压到 staging，`.new` + 备份替换，`--list-devices` 探测通过后才写 marker；失败回滚。
+- 运行中激活：`runtime_busy` 时下载/校验完成返回 pending，提示停止推理后激活；不会自动停止模型。
+- 移除：只删除清单/已知 CUDA 文件与 marker，保留基础后端和组件缓存；单元测试
+  `removes_only_managed_files` 验证不会删除 `llama-server.exe` 等非 CUDA 文件。
+
+### 8.6 多节点 / 异常场景
+
+| 场景 | 实现/验证 | 状态 |
+|---|---|---|
+| 节点 A 授权下载、节点 B 不受影响 | 许可与任务状态为每节点 AgentState/DB | [待验证]（需两台被控） |
+| 重启后许可保留 | `cuda_download_allowed` 写 agent DB | [单元/代码审查] |
+| 离线节点 | 主控 UI 显示「离线（状态未知）」，按钮禁用 | [代码审查] |
+| 旧版节点 | 未知指令 → UI 提示升级 | [代码审查] |
+| 传输中撤销许可 | 节点取消、保留 `.part` | [代码审查] |
+| 主控代下转发 | 控制通道分块 + 节点重新校验/探测 | [待验证]（需真实配对节点） |
+| 错误版本/损坏包 | 清单校验 + SHA-256 + rollback 测试 | 单元测试 |
+| 磁盘不足 | 下载前按下载量+2×安装占用检查 | [代码审查] |
+| 下载中断/续传 | Range + `.part`（未做真实断网注入） | [待验证] |
+| 推理中激活 | busy → pending，不停止模型 | [代码审查] |
+| v0.1.15/16 覆盖升级 | 哈希一致 adopt / 否则清理 | 单元测试 + 真实文件哈希 |
+
+### 8.7 构建/测试
+
+- Release run [47081095784](https://github.com/bianshuicheng/llanllm/actions/runs/47081095784)：
+  主控 75 / 被控 70 个单元测试通过，E2E 1 个通过；安装器内容检查通过。
+- 组件包/清单/主控安装包已作为 v0.2.0 资产发布。
