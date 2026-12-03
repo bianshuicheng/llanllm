@@ -301,3 +301,53 @@ export interface CudaStatus {
   relay_active?: boolean;
   task?: CudaTask;
 }
+
+export interface AiConnectionInfo {
+  version: string;
+  master_name: string;
+  app_exe: string | null;
+  mcp: {
+    adapter_path: string | null;
+    adapter_available: boolean;
+    adapter_args: string[];
+    api: {
+      port: number;
+      config_path: string;
+      started_at: number;
+      protocol: string;
+      error: string | null;
+    } | null;
+    config_path: string;
+    config_exists: boolean;
+    config_file: string;
+    protocol_note: string;
+    tools: string[];
+    write_operations: boolean;
+    unavailable_reason: string | null;
+  };
+  model_api: {
+    running: boolean;
+    chat_ready: boolean;
+    port: number;
+    model_ids: string[];
+    discovery_error: string | null;
+    base_urls: { label: string; url: string; local_only: boolean }[];
+    probe_origin: string;
+    auth_note: string;
+  };
+  local_mcp: {
+    saved_path: string | null;
+    effective_path: string | null;
+    effective_now: boolean;
+    running: boolean;
+    note: string;
+  };
+}
+
+export interface McpConfigPreview {
+  valid: boolean;
+  error: string | null;
+  error_field?: string;
+  servers: string[];
+  preview: string;
+}

@@ -219,6 +219,16 @@ pub async fn download_batch(
     let fail_msg: Option<String> =
         results.iter().find_map(|r| r.as_ref().err().cloned());
     let was_cancelled = hf.cancel.load(Ordering::SeqCst);
+    app.emit(
+        "models-changed",
+        serde_json::json!({
+            "reason": if was_cancelled { "hf_cancelled" } else { "hf_download" },
+            "ok": ok,
+            "failed": fail_msg.is_some(),
+            "at": chrono::Utc::now().timestamp(),
+        }),
+    )
+    .ok();
     hf.set_progress(HfProgress {
         repo: repo.clone(),
         file: files.last().map(|f| f.path.clone()).unwrap_or_default(),

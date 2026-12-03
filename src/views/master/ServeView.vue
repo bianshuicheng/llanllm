@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref } from "vue";
 import { ElMessage } from "element-plus";
-import { api } from "../../api";
+import { api, listenEvent } from "../../api";
 import {
   fmtBps,
   fmtPct,
@@ -107,18 +107,34 @@ function failureLocation(): string {
   return req ? `本机（${req}）` : "本机";
 }
 
-async function refresh() {
-  try {
-    models.value = await api.listModels();
-    nodes.value = await api.getNodes();
-    status.value = await api.llamaStatus();
-    if (!selectedModel.value || !models.value.some((m) => m.id === selectedModel.value)) {
-      const ok = models.value.find((m) => m.status === "ok");
-      if (ok) selectedModel.value = ok.id;
+let refreshInFlight: Promise<void> | null = null;
+async function refreshModels(warnOnInvalid = false) {
+  const prev = selectedModel.value;
+  const list = await api.listModels();
+  models.value = list;
+  if (!selectedModel.value || !list.some((m) => m.id === selectedModel.value && m.status === "ok")) {
+    const ok = list.find((m) => m.status === "ok");
+    if (ok) selectedModel.value = ok.id;
+    if (warnOnInvalid && prev && ok) {
+      ElMessage.warning(`之前选择的模型已不可用，已切换到「${ok.name}」`);
     }
-  } catch (e) {
-    ElMessage.error(`刷新失败：${e}`);
   }
+}
+
+async function refresh() {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    try {
+      await refreshModels(false);
+      nodes.value = await api.getNodes();
+      status.value = await api.llamaStatus();
+    } catch (e) {
+      ElMessage.error(`刷新失败：${e}`);
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
 }
 
 async function pollNodeProgress() {
@@ -373,32 +389,99 @@ async function offerOomRetry(reason: string) {
   }
 }
 
+let isActive = false;
+let polling = false;
+let dirtyModels = false;
+let unlistenModels: (() => void) | null = null;
+let onFocus: (() => void) | null = null;
+const logFollow = ref(true);
+
+function onLogScroll(e: Event) {
+  const el = e.target as HTMLElement;
+  logFollow.value = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+}
+function scrollLogToBottom() {
+  const el = document.getElementById("llama-log-panel");
+  if (el) el.scrollTop = el.scrollHeight;
+}
+function backToLatestLog() {
+  logFollow.value = true;
+  scrollLogToBottom();
+}
+
+async function pollStatus() {
+  if (polling) return;
+  polling = true;
+  try {
+    status.value = await api.llamaStatus();
+    const reason = status.value?.last_exit_reason;
+    if (reason && reason !== lastExitReasonShown && !status.value?.running) {
+      lastExitReasonShown = reason;
+      offerOomRetry(reason);
+    }
+    if (!reason) lastExitReasonShown = null;
+  } catch {
+    /* 短暂失败保留旧值 */
+  } finally {
+    polling = false;
+  }
+  await pollNodeProgress();
+  if (logFollow.value) nextTick(scrollLogToBottom);
+}
+
+function startPoll() {
+  stopPoll();
+  pollTimer = window.setInterval(pollStatus, 1500);
+}
+function stopPoll() {
+  if (pollTimer) window.clearInterval(pollTimer);
+  pollTimer = undefined;
+}
+
 onMounted(async () => {
   loadChat();
   await refresh();
-  pollTimer = window.setInterval(async () => {
-    try {
-      status.value = await api.llamaStatus();
-      // KeepAlive 下从模型页导入新模型后，返回本页模型下拉要能立刻看到（评审 #4）
-      models.value = await api.listModels();
-      // 显存不足退出 → 中文诊断 + 一键半层数重试（只弹一次，避免轮询重复）
-      const reason = status.value?.last_exit_reason;
-      if (reason && reason !== lastExitReasonShown && !status.value?.running) {
-        lastExitReasonShown = reason;
-        offerOomRetry(reason);
-      }
-      if (!reason) lastExitReasonShown = null;
-    } catch {
-      /* ignore */
-    }
-    pollNodeProgress();
-    const logBox = document.getElementById("llama-log-panel");
-    if (logBox) logBox.scrollTop = logBox.scrollHeight;
-  }, 1500);
+  startPoll();
+  listenEvent("models-changed", () => {
+    if (isActive) refreshModels(true);
+    else dirtyModels = true;
+  }).then((u) => (unlistenModels = u));
+  listenEvent("llama-status", () => {
+    if (isActive) pollStatus();
+  }).then((u) => {
+    const prev = unlistenModels;
+    unlistenModels = () => {
+      prev?.();
+      u();
+    };
+  });
+  onFocus = () => {
+    if (isActive) refresh();
+  };
+  window.addEventListener("focus", onFocus);
+});
+
+onActivated(() => {
+  isActive = true;
+  if (dirtyModels) {
+    dirtyModels = false;
+    refreshModels(true);
+  }
+  refresh();
+  pollStatus();
+  startPoll();
+});
+onDeactivated(() => {
+  isActive = false;
+  stopPoll();
 });
 
 onUnmounted(() => {
-  if (pollTimer) window.clearInterval(pollTimer);
+  stopPoll();
+  unlistenModels?.();
+  unlistenModels = null;
+  if (onFocus) window.removeEventListener("focus", onFocus);
+  onFocus = null;
 });
 </script>
 
@@ -698,10 +781,15 @@ onUnmounted(() => {
       <template #header>
         <div class="card-head">
           <span>llama-server 实时日志</span>
-          <span class="hint">分布式层分配信息会出现在这里</span>
+          <div style="display: flex; gap: 8px; align-items: center">
+            <span class="hint">分布式层分配信息会出现在这里</span>
+            <el-button v-if="!logFollow" size="small" type="primary" plain @click="backToLatestLog">
+              回到最新
+            </el-button>
+          </div>
         </div>
       </template>
-      <div id="llama-log-panel" class="log-panel" style="height: 300px">
+      <div id="llama-log-panel" class="log-panel" style="height: 300px" @scroll="onLogScroll">
         {{ status?.logs?.join("\n") || "暂无日志" }}
       </div>
     </el-card>

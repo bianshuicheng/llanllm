@@ -3,8 +3,10 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentStatusView,
   BootstrapToken,
+  AiConnectionInfo,
   CudaStatus,
   DeviceList,
+  McpConfigPreview,
   LlamaStatus,
   MasterInfo,
   ModelRow,
@@ -100,6 +102,30 @@ export const api = {
   cudaLocalRemove: () => invoke<string>("cuda_local_remove"),
   cudaLocalClearCache: () => invoke<string>("cuda_local_clear_cache"),
   cudaRelayToNode: (nodeId: string) => invoke<string>("cuda_relay_to_node", { nodeId }),
+  aiConnectionInfo: () => invoke<AiConnectionInfo>("ai_connection_info"),
+  aiTestModelApi: (baseUrl: string, modelId: string) =>
+    invoke<{
+      ok: boolean;
+      probe_origin: string;
+      base_url: string;
+      model: string;
+      models: string[];
+      reply: string;
+      latency_ms: number;
+      note: string;
+    }>("ai_test_model_api", { baseUrl, modelId }),
+  aiTestMcp: () =>
+    invoke<{
+      ok: boolean;
+      adapter_path: string;
+      tools: string[];
+      called_tool: string;
+      status_preview: string;
+      note: string;
+    }>("ai_test_mcp"),
+  pickMcpConfigFile: () => invoke<string>("pick_mcp_config_file"),
+  mcpConfigPreview: (path: string) => invoke<McpConfigPreview>("mcp_config_preview", { path }),
+  llamaRestart: () => invoke<unknown>("llama_restart"),
 
   // —— HF 下载 ——
   hfListFiles: (repoId: string) =>

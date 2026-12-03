@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, listenEvent } from "../../api";
 import { fmtBps, fmtBytes, fmtPct, gpuKindLabel } from "../../types";
@@ -27,11 +27,6 @@ async function refresh(silent = false) {
       masterVersion.value = (await api.getMasterInfo()).version;
     }
     tokens.value = await api.listBootstrapTokens();
-    // 详情打开时按节点 id 刷新引用（评审 #5：避免心跳替换列表后详情显示旧值）
-    if (detail.value) {
-      const f = nodes.value.find((n) => n.id === detail.value!.id);
-      if (f) detail.value = f;
-    }
     // 配对弹窗打开时轮询到目标已配对 → 自动收尾（事件不可靠时的兜底）
     if (pairDialog.value && pairingNodeId.value) {
       const t = nodes.value.find((n) => n.id === pairingNodeId.value);
@@ -201,10 +196,14 @@ async function pushUpdate(n: NodeView) {
   }
 }
 
+function startMainPoll() {
+  if (pollTimer) window.clearInterval(pollTimer);
+  pollTimer = window.setInterval(() => refresh(true), 2000);
+}
 onMounted(async () => {
   await refresh();
-  // 轮询兜底（事件在某些环境下不可靠）
-  pollTimer = window.setInterval(() => refresh(true), 2000);
+  // 轮询兜底（事件在某些环境下不可靠；仅页面激活时运行）
+  startMainPoll();
   unlisteners.push(
     await listenEvent<NodeView[]>("nodes-changed", (list) => {
       nodes.value = list;
@@ -236,6 +235,26 @@ onMounted(async () => {
   );
 });
 
+onActivated(() => {
+  refresh(true);
+  startMainPoll();
+  const d = detail.value;
+  if (d) {
+    loadDetailGpu(d);
+    loadDetailAutostart(d);
+    loadDetailCuda(d);
+    stopCudaPoll();
+    cudaTimer = window.setInterval(() => {
+      const cur = detail.value;
+      if (cur) loadDetailCuda(cur);
+    }, 1500);
+  }
+});
+onDeactivated(() => {
+  if (pollTimer) window.clearInterval(pollTimer);
+  pollTimer = undefined;
+  stopCudaPoll();
+});
 onUnmounted(() => {
   stopCudaPoll();
   if (pollTimer) window.clearInterval(pollTimer);
@@ -253,8 +272,10 @@ function vramText(n: NodeView): string {
   return `${n.vram_total_mb} MB${free}`;
 }
 
-// 详情弹窗
-const detail = ref<NodeView | null>(null);
+// 详情弹窗：只保存节点 ID，所有展示都从最新 nodes 列表派生。
+// 心跳替换列表后详情原地更新；节点移除时自动关闭。
+const detailId = ref<string | null>(null);
+const detail = computed(() => nodes.value.find((n) => n.id === detailId.value) || null);
 
 let cudaTimer: number | undefined;
 function stopCudaPoll() {
@@ -265,12 +286,17 @@ function stopCudaPoll() {
 }
 
 function openDetail(n: NodeView) {
-  detail.value = n;
-  loadDetailGpu(n);
-  loadDetailAutostart(n);
+  detailId.value = n.id;
+  const cur = detail.value;
+  if (!cur) return;
+  loadDetailGpu(cur);
+  loadDetailAutostart(cur);
   stopCudaPoll();
-  loadDetailCuda(n);
-  if (n.online) cudaTimer = window.setInterval(() => loadDetailCuda(n), 1500);
+  loadDetailCuda(cur);
+  cudaTimer = window.setInterval(() => {
+    const d = detail.value;
+    if (d) loadDetailCuda(d);
+  }, 1500);
 }
 
 // —— 远程自启开关（评审 #8：详情补上「登录 Windows 后自动运行」并回读） ——
@@ -331,6 +357,9 @@ async function doExport() {
 function fmtTime(ts: number): string {
   return new Date(ts * 1000).toLocaleString("zh-CN");
 }
+function fmtSample(ts: number | null): string {
+  return ts ? new Date(ts).toLocaleTimeString("zh-CN") : "";
+}
 
 async function revokeToken(t: BootstrapToken) {
   try {
@@ -353,20 +382,31 @@ function backendOk(b: string | null | undefined): boolean {
   return !!b && (b.startsWith("Vulkan: ") || b.startsWith("CUDA: "));
 }
 
+let detailGpuSeq = 0;
+const detailGpuError = ref("");
+const detailGpuAt = ref<number | null>(null);
+
 async function loadDetailGpu(n: NodeView) {
-  detailGpu.value = null;
+  const id = n.id;
+  const seq = ++detailGpuSeq;
   detailGpuLoading.value = true;
   try {
-    detailGpu.value = (await api.nodeRequest(n.id, "device.list", {})) as {
+    const r = (await api.nodeRequest(id, "device.list", {})) as {
       devices: BackendDevice[];
       choice?: DeviceChoice;
       current: number;
       applied?: [string, number] | null;
     };
-  } catch {
-    detailGpu.value = null;
+    // 快速从 A 切到 B：A 的慢响应不能覆盖 B
+    if (detailId.value !== id || seq !== detailGpuSeq) return;
+    detailGpu.value = r;
+    detailGpuError.value = "";
+    detailGpuAt.value = Date.now();
+  } catch (e) {
+    if (detailId.value !== id || seq !== detailGpuSeq) return;
+    detailGpuError.value = `设备列表读取失败：${e}`;
   } finally {
-    detailGpuLoading.value = false;
+    if (detailId.value === id && seq === detailGpuSeq) detailGpuLoading.value = false;
   }
 }
 
@@ -437,6 +477,8 @@ function currentDetailDevice(): string {
 // —— 节点 CUDA 可选组件（逐台授权/下载/转发；状态由节点运行时探测） ——
 const detailCuda = ref<CudaStatus | null>(null);
 const detailCudaError = ref("");
+const detailCudaAt = ref<number | null>(null);
+let detailCudaSeq = 0;
 const detailCudaPct = computed(() => {
   const t = detailCuda.value?.task;
   if (!t || !t.total) return 0;
@@ -444,30 +486,37 @@ const detailCudaPct = computed(() => {
 });
 
 async function loadDetailCuda(n: NodeView) {
+  const id = n.id;
+  const seq = ++detailCudaSeq;
   if (!n.online) {
-    detailCuda.value = null;
-    detailCudaError.value = "节点离线：连接状态未知，无法读取或执行 CUDA 操作";
+    detailCudaError.value = "节点离线：以下为最后已知数据（可能过期）。节点重连后会原地恢复刷新。";
     return;
   }
   try {
-    detailCuda.value = (await api.nodeRequest(n.id, "cuda.status", {})) as CudaStatus;
+    const r = (await api.nodeRequest(id, "cuda.status", {})) as CudaStatus;
+    if (detailId.value !== id || seq !== detailCudaSeq) return;
+    detailCuda.value = r;
     detailCudaError.value = "";
+    detailCudaAt.value = Date.now();
   } catch (e) {
-    detailCuda.value = null;
+    if (detailId.value !== id || seq !== detailCudaSeq) return;
     const msg = String(e);
     detailCudaError.value =
       msg.includes("未知指令") || msg.toLowerCase().includes("unknown")
         ? "节点版本过旧，不支持 CUDA 组件管理。请先在「更新」中升级该节点到新版。"
-        : `读取节点 CUDA 状态失败：${msg}`;
+        : `读取节点 CUDA 状态失败：${msg}（保留最后已知数据）`;
   }
 }
 
 async function toggleCudaPermission(v: boolean) {
   if (!detail.value) return;
+  const id = detail.value.id;
   try {
-    detailCuda.value = (await api.nodeRequest(detail.value.id, "cuda.permission.set", {
+    const r = (await api.nodeRequest(id, "cuda.permission.set", {
       allowed: v,
     })) as CudaStatus;
+    if (detailId.value !== id) return;
+    detailCuda.value = r;
     ElMessage.success(
       v ? "已允许该节点下载 CUDA 组件（仅授权，不会自动下载）" : "已禁止下载（进行中的任务会取消并保留断点）",
     );
@@ -644,7 +693,14 @@ const detailOpen = computed({
   set: (v: boolean) => {
     if (!v) {
       stopCudaPoll();
-      detail.value = null;
+      detailId.value = null;
+      detailGpu.value = null;
+      detailCuda.value = null;
+      detailCudaError.value = "";
+      detailCudaAt.value = null;
+      detailGpuError.value = "";
+      detailGpuAt.value = null;
+      detailAutostart.value = null;
     }
   },
 });
@@ -916,6 +972,13 @@ function gpuMemText(n: NodeView): string {
         :title="`设备设置待确认：${detailGpu.choice.pending_reason}`"
         style="margin-top: 8px"
       />
+      <el-alert
+        v-if="detailGpuError"
+        type="warning"
+        :closable="false"
+        :title="`${detailGpuError}${detailGpuAt ? '（最后成功 ' + fmtSample(detailGpuAt) + '）' : ''}`"
+        style="margin-top: 8px"
+      />
       <el-card shadow="never" style="margin-top: 12px">
         <template #header>
           <div style="display: flex; justify-content: space-between; align-items: center">
@@ -929,6 +992,7 @@ function gpuMemText(n: NodeView): string {
           :type="detail.online ? 'error' : 'info'"
           :closable="false"
           :title="detailCudaError"
+          :description="detailCudaAt ? `最后成功采样：${fmtSample(detailCudaAt)}` : ''"
         />
         <template v-else-if="detailCuda">
           <el-alert

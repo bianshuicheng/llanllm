@@ -1,8 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onActivated, onMounted, onUnmounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { api } from "../../api";
-import { fmtBytes, fmtPct, type CudaStatus, type DeviceList } from "../../types";
+import { api, listenEvent } from "../../api";
+import {
+  fmtBytes,
+  fmtPct,
+  type AiConnectionInfo,
+  type CudaStatus,
+  type DeviceList,
+  type McpConfigPreview,
+} from "../../types";
 
 const info = ref<{
   master_id: string;
@@ -13,7 +20,6 @@ const info = ref<{
   version: string;
 } | null>(null);
 const dark = ref(false);
-const timers: number[] = [];
 const NL = String.fromCharCode(10);
 const hfMirror = ref("https://huggingface.co");
 const autostart = ref(false);
@@ -26,6 +32,292 @@ const cudaPct = computed(() => {
   return Math.min(99.99, (t.bytes / t.total) * 100);
 });
 const mcp = ref<{ path: string; exists: boolean; json_preview: string } | null>(null);
+
+// —— 连接 AI 工具 ——
+type AiClient = "claude" | "cursor" | "vscode" | "generic" | "other";
+const AI_CLIENTS: { value: AiClient; label: string }[] = [
+  { value: "claude", label: "Claude Desktop（mcpServers）" },
+  { value: "cursor", label: "Cursor（mcpServers）" },
+  { value: "vscode", label: "VS Code（servers / mcp.json）" },
+  { value: "generic", label: "其他 MCP / OpenAI 兼容客户端（通用模板）" },
+  { value: "other", label: "我不知道客户端类型（填写名称）" },
+];
+const ai = ref<AiConnectionInfo | null>(null);
+const aiTab = ref<"mcp" | "model" | "local">("mcp");
+const aiClient = ref<AiClient>("claude");
+const aiClientOther = ref("");
+const aiBusy = ref(false);
+const aiMcpTest = ref<{
+  tools: string[];
+  called_tool: string;
+  status_preview: string;
+  adapter_path: string;
+} | null>(null);
+const aiModelTest = ref<{
+  probe_origin: string;
+  base_url: string;
+  model: string;
+  reply: string;
+  latency_ms: number;
+  note: string;
+} | null>(null);
+const sameMachine = ref(false);
+const modelAddr = ref("");
+const modelId = ref("");
+const localDraft = ref("");
+const localTouched = ref(false);
+const localPreview = ref<McpConfigPreview | null>(null);
+const copyDialog = ref(false);
+const copyText = ref("");
+const copyTitle = ref("复制内容");
+const mcpPreviewKind = ref<"prompt" | "config">("prompt");
+const modelPreviewKind = ref<"prompt" | "config">("prompt");
+
+const aiClientName = computed(() => {
+  const c = AI_CLIENTS.find((x) => x.value === aiClient.value);
+  return aiClient.value === "other" ? aiClientOther.value.trim() : c?.label || "客户端";
+});
+
+const mcpConfigObject = computed(() => {
+  const path = ai.value?.mcp.adapter_path;
+  if (!path) return null;
+  const args = ai.value?.mcp.adapter_args || [];
+  if (aiClient.value === "vscode") {
+    return { servers: { llanllm: { type: "stdio", command: path, args } } };
+  }
+  return { mcpServers: { llanllm: { command: path, args } } };
+});
+const mcpConfigText = computed(() =>
+  mcpConfigObject.value ? JSON.stringify(mcpConfigObject.value, null, 2) : "",
+);
+const mcpPreviewText = computed(() =>
+  mcpPreviewKind.value === "prompt" ? mcpPrompt.value : mcpConfigText.value,
+);
+
+const mcpBlockedReason = computed(() => {
+  if (!ai.value) return "正在读取主控状态…";
+  if (!ai.value.mcp.adapter_available) return ai.value.mcp.unavailable_reason || "未找到 MCP 适配器";
+  if (!ai.value.mcp.api || ai.value.mcp.api.error) {
+    return ai.value.mcp.api?.error || "主控本地只读接口未就绪";
+  }
+  if (aiClient.value === "other" && !aiClientOther.value.trim()) return "请先填写客户端名称";
+  return "";
+});
+
+const mcpPrompt = computed(() => {
+  if (!ai.value || mcpBlockedReason.value) return "";
+  const tool = ai.value.mcp.tools[0] || "llan_master_status";
+  return (
+    "请帮我把 llanllm 主控台添加到「" +
+    aiClientName.value +
+    "」，让我可以直接问“哪些节点在线、当前模型是否就绪”。" +
+    NL +
+    NL +
+    "这是本机生成的 MCP 配置：" +
+    NL +
+    "```json" +
+    NL +
+    mcpConfigText.value +
+    NL +
+    "```" +
+    NL +
+    NL +
+    "配置中的 command 是本机绝对路径（可能含空格/中文）。请按该客户端的要求合并到现有 MCP 配置，保留其他服务，不要改动无关条目。" +
+    NL +
+    NL +
+    "加载后请：1) 列出实际可用工具；2) 调用一次 " +
+    tool +
+    "（只读）；3) 告诉我返回的采样时间、在线节点数和当前模型状态。" +
+    NL +
+    "成功标准：工具列表中出现 " +
+    ai.value.mcp.tools.join(" / ") +
+    "，且调用返回 isError=false。" +
+    NL +
+    NL +
+    "如果你不能修改配置文件，请给出准确的图形界面步骤和可粘贴配置；不要猜测配置文件位置。该 MCP 只读，不提供执行命令、改防火墙或升级节点。"
+  );
+});
+
+const availableBaseUrls = computed(() => {
+  const all = ai.value?.model_api.base_urls || [];
+  return sameMachine.value ? all : all.filter((x) => !x.local_only);
+});
+const selectedBaseUrl = computed(() => modelAddr.value || availableBaseUrls.value[0]?.url || "");
+const modelCopyBlockedReason = computed(() => {
+  if (!ai.value?.model_api.running) return "推理服务未运行：请先在「推理服务」页启动";
+  if (!availableBaseUrls.value.length) return sameMachine.value ? "没有可用地址" : "没有局域网地址可选";
+  if (!modelId.value) return "尚未发现模型 ID";
+  return "";
+});
+const modelPreviewText = computed(() =>
+  modelPreviewKind.value === "prompt" ? modelPrompt.value : modelConfigText.value,
+);
+const modelConfigText = computed(() =>
+  JSON.stringify(
+    {
+      base_url: selectedBaseUrl.value,
+      model: modelId.value,
+      api_key: "",
+      note: "llama-server 默认未启用 API Key；如客户端必填，请按客户端要求安全输入，不要使用配对密钥。",
+    },
+    null,
+    2,
+  ),
+);
+const modelPrompt = computed(() => {
+  if (!ai.value || modelCopyBlockedReason.value) return "";
+  return (
+    "请在「" +
+    aiClientName.value +
+    "」中添加我的本地模型服务。Base URL 为 " +
+    selectedBaseUrl.value +
+    "，模型 ID 为 " +
+    modelId.value +
+    "。" +
+    NL +
+    NL +
+    "请保留已有供应商，从客户端所在机器发起：1) 查询 " +
+    selectedBaseUrl.value +
+    "/models 并确认能看到该模型 ID；2) 发一句“请回复连接成功”。" +
+    NL +
+    "如果失败，请区分：地址不可达、服务未就绪（404/空列表）、鉴权失败（401/403）、模型 ID 错误。" +
+    NL +
+    NL +
+    "可用配置字段：" +
+    NL +
+    modelConfigText.value +
+    NL +
+    NL +
+    "如果客户端不支持自定义 OpenAI 兼容供应商，请说明支持条件；不要假设普通云端聊天网页可以直接访问我电脑上的地址。"
+  );
+});
+
+async function refreshAi() {
+  try {
+    ai.value = await api.aiConnectionInfo();
+    const urls = ai.value.model_api.base_urls.filter((x) => sameMachine.value || !x.local_only);
+    if (!urls.some((x) => x.url === modelAddr.value)) {
+      modelAddr.value = urls[0]?.url || "";
+    }
+    if (!ai.value.model_api.model_ids.includes(modelId.value)) {
+      modelId.value = ai.value.model_api.model_ids[0] || "";
+    }
+    if (!localTouched.value && ai.value.local_mcp.saved_path) {
+      localDraft.value = ai.value.local_mcp.saved_path;
+      if (!localPreview.value) previewLocalMcp();
+    }
+  } catch {
+    /* 页面轮询忽略瞬时错误 */
+  }
+}
+
+async function copySafe(text: string, title: string) {
+  if (!text) {
+    ElMessage.warning("当前没有可复制的内容，请先按提示补齐信息");
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    ElMessage.success("已复制到剪贴板");
+  } catch {
+    copyText.value = text;
+    copyTitle.value = title;
+    copyDialog.value = true;
+  }
+}
+
+async function testMcp() {
+  aiBusy.value = true;
+  aiMcpTest.value = null;
+  try {
+    const r = await api.aiTestMcp();
+    aiMcpTest.value = r;
+    ElMessage.success("本机 MCP 协议自测通过（工具枚举 + 一次只读调用）");
+  } catch (e) {
+    ElMessage.error(String(e));
+  } finally {
+    aiBusy.value = false;
+  }
+}
+
+async function testModelApi() {
+  if (!selectedBaseUrl.value || !modelId.value) {
+    ElMessage.warning("请先选择地址和模型 ID");
+    return;
+  }
+  aiBusy.value = true;
+  aiModelTest.value = null;
+  try {
+    const r = await api.aiTestModelApi(selectedBaseUrl.value, modelId.value);
+    aiModelTest.value = r;
+    ElMessage.success(`模型 API 测试通过（${r.latency_ms}ms，发起方：${r.probe_origin}）`);
+  } catch (e) {
+    ElMessage.error(String(e));
+  } finally {
+    aiBusy.value = false;
+  }
+}
+
+async function pickLocalMcp() {
+  try {
+    localDraft.value = await api.pickMcpConfigFile();
+    localTouched.value = true;
+    await previewLocalMcp();
+  } catch (e) {
+    if (String(e) !== "已取消") ElMessage.error(String(e));
+  }
+}
+
+async function previewLocalMcp() {
+  if (!localDraft.value.trim()) {
+    localPreview.value = null;
+    return;
+  }
+  try {
+    localPreview.value = await api.mcpConfigPreview(localDraft.value.trim());
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function saveLocalMcp() {
+  if (!localDraft.value.trim()) {
+    ElMessage.warning("请先选择 MCP JSON 文件");
+    return;
+  }
+  await previewLocalMcp();
+  if (!localPreview.value?.valid) {
+    ElMessage.error(localPreview.value?.error || "JSON 校验未通过");
+    return;
+  }
+  try {
+    ElMessage.success(await api.setMcpConfig(localDraft.value.trim()));
+    localTouched.value = false;
+    await refreshAi();
+    mcp.value = await api.getMcpConfig();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function restartForMcp() {
+  try {
+    await ElMessageBox.confirm(
+      "重启推理服务会中断当前生成/对话，并在加载模型期间暂时不可用。确定立即重启以应用本地 MCP 配置？",
+      "重启推理服务使 MCP 配置生效",
+      { type: "warning", confirmButtonText: "重启并生效", cancelButtonText: "取消" },
+    );
+  } catch {
+    return;
+  }
+  try {
+    ElMessage.success("已请求重启；就绪后请重新验证 MCP 配置");
+    await api.llamaRestart();
+    await refreshAi();
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
 
 async function setMcp() {
   try {
@@ -287,11 +579,17 @@ function toggleDark(v: boolean) {
   localStorage.setItem("llanllm-dark", v ? "1" : "0");
 }
 
+let unlisteners: (() => void)[] = [];
 onMounted(async () => {
   refresh();
   refreshCuda();
-  const cudaTimer = window.setInterval(refreshCuda, 2000);
-  timers.push(cudaTimer);
+  refreshAi();
+  if (localDraft.value) previewLocalMcp();
+  listenEvent("llama-status", () => refreshAi()).then((u) => unlisteners.push(u));
+  listenEvent("cuda-status", () => {
+    refreshCuda();
+    refreshAi();
+  }).then((u) => unlisteners.push(u));
   dark.value = localStorage.getItem("llanllm-dark") === "1";
   document.documentElement.classList.toggle("dark", dark.value);
   try {
@@ -315,8 +613,13 @@ onMounted(async () => {
     /* ignore */
   }
 });
+onActivated(() => {
+  refreshCuda();
+  refreshAi();
+});
 onUnmounted(() => {
-  timers.forEach((t) => window.clearInterval(t));
+  unlisteners.forEach((u) => u());
+  unlisteners = [];
 });
 </script>
 
@@ -520,22 +823,255 @@ onUnmounted(() => {
     </el-card>
 
     <el-card shadow="never" style="margin-bottom: 16px">
-      <template #header>AI MCP 工具（调试优化）</template>
+      <template #header>
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px">
+          <span>连接 AI 工具</span>
+          <el-select v-model="aiClient" size="small" style="width: 260px">
+            <el-option v-for="c in AI_CLIENTS" :key="c.value" :label="c.label" :value="c.value" />
+          </el-select>
+        </div>
+      </template>
+      <el-input
+        v-if="aiClient === 'other'"
+        v-model="aiClientOther"
+        size="small"
+        placeholder="请输入客户端名称（不要猜测配置文件位置）"
+        style="margin-bottom: 10px; width: 360px"
+      />
+
       <el-alert
-        type="warning"
+        v-if="!ai"
+        type="info"
         :closable="false"
-        title="⚠️ 仅添加可信的 MCP server——MCP 子进程继承 llama-server 权限（含文件/命令访问能力）。此功能走 llama.cpp 的 --mcp-servers-config，仅本地使用。"
+        title="正在读取主控/AI 接入状态…"
         style="margin-bottom: 10px"
       />
-      <div class="row">
-        <span>配置文件：{{ mcp?.path || "未配置" }}</span>
-        <el-button size="small" @click="setMcp">设置…</el-button>
-      </div>
-      <pre v-if="mcp?.exists" class="mcp-preview">{{ mcp.json_preview }}</pre>
-      <p class="hint">
-        Cursor 兼容 JSON，例如：{"mcpServers":{"filesystem":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","D:\\data"]}}}
-      </p>
+
+      <el-tabs v-model="aiTab">
+        <!-- 1. 外部 AI 查看主控台：只读 MCP -->
+        <el-tab-pane label="让外部 AI 查看主控台（MCP）" name="mcp">
+          <el-alert
+            v-if="mcpBlockedReason"
+            type="warning"
+            :closable="false"
+            :title="mcpBlockedReason"
+            style="margin-bottom: 10px"
+          />
+          <el-descriptions v-if="ai" :column="2" size="small" border>
+            <el-descriptions-item label="适配器（stdio）" :span="2">
+              <span style="word-break: break-all">{{ ai.mcp.adapter_path || "未找到" }}</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="本地只读接口">
+              {{ ai.mcp.api ? `127.0.0.1:${ai.mcp.api.port}（仅本机）` : "未就绪" }}
+            </el-descriptions-item>
+            <el-descriptions-item label="工具">
+              {{ ai.mcp.tools.join(" / ") }}
+            </el-descriptions-item>
+            <el-descriptions-item label="写操作">
+              <el-tag type="info" size="small">不提供（只读）</el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="令牌">
+              <span class="hint">随机令牌仅写在本机数据目录，不出现在复制内容中</span>
+            </el-descriptions-item>
+          </el-descriptions>
+          <p class="hint" style="margin-top: 8px">
+            外部客户端启动该适配器后，可查询主控状态、节点摘要、最近错误与模型库；
+            主控未启动时工具会返回可操作提示。不会把模型 API 地址或本地 MCP 配置文件路径当作 MCP 服务地址。
+          </p>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px">
+            <el-button
+              type="primary"
+              size="small"
+              :disabled="!!mcpBlockedReason"
+              @click="copySafe(mcpPrompt, '给 AI 的 MCP 提示词')"
+            >
+              复制给 AI 的提示词
+            </el-button>
+            <el-button
+              size="small"
+              :disabled="!!mcpBlockedReason"
+              @click="copySafe(mcpConfigText, 'MCP 配置')"
+            >
+              复制配置
+            </el-button>
+            <el-button size="small" :loading="aiBusy" :disabled="!!mcpBlockedReason" @click="testMcp">
+              测试连接（本机协议自测）
+            </el-button>
+            <el-radio-group v-model="mcpPreviewKind" size="small" style="margin-left: auto">
+              <el-radio-button value="prompt">提示词预览</el-radio-button>
+              <el-radio-button value="config">配置预览</el-radio-button>
+            </el-radio-group>
+          </div>
+          <pre class="mcp-preview">{{ mcpPreviewText || "请先补齐适配器/本地接口后生成" }}</pre>
+          <el-alert
+            v-if="aiMcpTest"
+            type="success"
+            :closable="false"
+            style="margin-top: 8px"
+            :title="`协议自测通过：工具 ${aiMcpTest.tools.join(', ')}；已调用 ${aiMcpTest.called_tool}`"
+            :description="aiMcpTest.status_preview"
+          />
+        </el-tab-pane>
+
+        <!-- 2. 外部 AI 使用模型 API -->
+        <el-tab-pane label="让外部 AI 使用这里的模型（模型 API）" name="model">
+          <el-alert
+            v-if="modelCopyBlockedReason"
+            type="warning"
+            :closable="false"
+            :title="modelCopyBlockedReason"
+            style="margin-bottom: 10px"
+          />
+          <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 10px">
+            <span class="hint">客户端位置</span>
+            <el-radio-group v-model="sameMachine" size="small">
+              <el-radio-button :value="false">另一台局域网电脑</el-radio-button>
+              <el-radio-button :value="true">与主控同一台电脑</el-radio-button>
+            </el-radio-group>
+            <span class="hint">远端客户端不能使用 127.0.0.1</span>
+          </div>
+          <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center">
+            <span class="hint">Base URL</span>
+            <el-select v-model="modelAddr" size="small" style="width: 360px" placeholder="等待可选地址">
+              <el-option
+                v-for="a in availableBaseUrls"
+                :key="a.url"
+                :label="`${a.label} · ${a.url}`"
+                :value="a.url"
+              />
+            </el-select>
+            <span class="hint">模型 ID</span>
+            <el-select v-model="modelId" size="small" style="width: 300px" placeholder="等待发现模型">
+              <el-option v-for="m in ai?.model_api.model_ids || []" :key="m" :label="m" :value="m" />
+            </el-select>
+          </div>
+          <el-alert
+            v-if="ai?.model_api.discovery_error"
+            type="info"
+            :closable="false"
+            :title="ai.model_api.discovery_error"
+            style="margin-top: 8px"
+          />
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px">
+            <el-button
+              type="primary"
+              size="small"
+              :disabled="!!modelCopyBlockedReason"
+              @click="copySafe(modelPrompt, '给 AI 的模型 API 提示词')"
+            >
+              复制给 AI 的提示词
+            </el-button>
+            <el-button
+              size="small"
+              :disabled="!!modelCopyBlockedReason"
+              @click="copySafe(modelConfigText, '模型 API 配置')"
+            >
+              复制配置
+            </el-button>
+            <el-button
+              size="small"
+              :loading="aiBusy"
+              :disabled="!!modelCopyBlockedReason"
+              @click="testModelApi"
+            >
+              测试连接（从主控本机）
+            </el-button>
+            <el-radio-group v-model="modelPreviewKind" size="small" style="margin-left: auto">
+              <el-radio-button value="prompt">提示词预览</el-radio-button>
+              <el-radio-button value="config">配置预览</el-radio-button>
+            </el-radio-group>
+          </div>
+          <pre class="mcp-preview">{{ modelPreviewText || "请先启动推理服务并发现模型" }}</pre>
+          <p class="hint">
+            探测发起方：主控本机。主控侧测试通过不代表远端客户端可达；请在客户端机器上再做一次模型发现与对话。
+          </p>
+          <el-alert
+            v-if="aiModelTest"
+            type="success"
+            :closable="false"
+            style="margin-top: 8px"
+            :title="`模型 API 测试通过（${aiModelTest.latency_ms}ms，发起方：${aiModelTest.probe_origin}）`"
+            :description="`模型 ${aiModelTest.model}；回复：${aiModelTest.reply || '(空)'}`"
+          />
+        </el-tab-pane>
+
+        <!-- 3. 本地模型调用外部 MCP 工具 -->
+        <el-tab-pane label="让本地模型调用外部 MCP 工具" name="local">
+          <el-alert
+            type="warning"
+            :closable="false"
+            title="⚠️ 仅添加可信的 MCP server——MCP 子进程继承 llama-server 权限（含文件/命令访问）。这里配置的是「本地模型 → 外部工具」，与上面的「外部 AI → 主控台」不同。"
+            style="margin-bottom: 10px"
+          />
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
+            <el-input
+              v-model="localDraft"
+              size="small"
+              placeholder="选择 Cursor/Claude 兼容的 MCP JSON 文件"
+              style="flex: 1; min-width: 320px"
+              @change="
+                () => {
+                  localTouched = true;
+                  previewLocalMcp();
+                }
+              "
+            />
+            <el-button size="small" @click="pickLocalMcp">选择文件…</el-button>
+            <el-button size="small" :disabled="!localDraft" @click="previewLocalMcp">
+              校验/预览
+            </el-button>
+            <el-button size="small" type="primary" :disabled="!localPreview?.valid" @click="saveLocalMcp">
+              保存配置
+            </el-button>
+          </div>
+          <el-alert
+            v-if="localPreview && !localPreview.valid"
+            type="error"
+            :closable="false"
+            style="margin-top: 8px"
+            :title="`JSON 校验失败：${localPreview.error || '未知错误'}`"
+            :description="localPreview.error_field || ''"
+          />
+          <pre v-if="localPreview?.preview" class="mcp-preview">{{ localPreview.preview }}</pre>
+          <el-descriptions :column="2" size="small" border style="margin-top: 10px">
+            <el-descriptions-item label="已保存路径">
+              {{ ai?.local_mcp.saved_path || "未配置" }}
+            </el-descriptions-item>
+            <el-descriptions-item label="当前运行是否生效">
+              <el-tag :type="ai?.local_mcp.effective_now ? 'success' : 'warning'" size="small">
+                {{ ai?.local_mcp.effective_now ? "已生效" : "未生效（需重启）" }}
+              </el-tag>
+            </el-descriptions-item>
+            <el-descriptions-item label="状态说明" :span="2">
+              {{ ai?.local_mcp.note || "-" }}
+            </el-descriptions-item>
+          </el-descriptions>
+          <div style="margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap">
+            <el-button
+              size="small"
+              type="warning"
+              :disabled="!ai?.local_mcp.running || !ai?.local_mcp.saved_path"
+              @click="restartForMcp"
+            >
+              重启推理服务并生效
+            </el-button>
+            <span class="hint">保存只写入配置路径；“已生效”以当前运行服务的启动参数为准。</span>
+          </div>
+          <p class="hint">
+            这里配置后，只有当前模型与聊天客户端真正支持工具调用时才会使用 MCP 工具；
+            “配置已保存”不等于“模型已会调用工具”。
+          </p>
+        </el-tab-pane>
+      </el-tabs>
     </el-card>
+
+    <el-dialog v-model="copyDialog" :title="copyTitle" width="640px">
+      <el-input v-model="copyText" type="textarea" :rows="14" readonly />
+      <template #footer>
+        <el-button @click="copyDialog = false">关闭</el-button>
+        <span class="hint" style="margin-left: 10px">文本框已全选可用 Ctrl+A / Ctrl+C</span>
+      </template>
+    </el-dialog>
 
     <el-card shadow="never" style="margin-bottom: 16px">
       <template #header>网络安全</template>

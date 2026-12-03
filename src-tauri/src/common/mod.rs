@@ -8,6 +8,7 @@ pub mod device;
 pub mod resources;
 pub mod progress;
 pub mod gguf;
+pub mod mcp_bridge;
 pub mod diag;
 pub mod elevate;
 pub mod paths;

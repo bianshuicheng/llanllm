@@ -217,6 +217,8 @@ pub struct AppState {
     pub last_success: Mutex<Option<SuccessRecord>>,
     /// CUDA 可选组件管理（本机 + 逐节点转发）
     pub cuda: Arc<crate::master::cuda::CudaManager>,
+    /// 本机只读 MCP 接口（127.0.0.1 随机端口）
+    pub mcp_api: Mutex<Option<crate::master::mcp_api::McpApiInfo>>,
     pub models_dir_override: Mutex<Option<PathBuf>>,
     pub hf: Arc<crate::master::hf::HfState>,
 }
@@ -248,6 +250,7 @@ impl AppState {
             llama_retry: Mutex::new(None),
             last_success: Mutex::new(None),
             cuda: Arc::new(crate::master::cuda::CudaManager::new()),
+            mcp_api: Mutex::new(None),
             models_dir_override: Mutex::new(models_dir.map(PathBuf::from)),
             hf: Arc::new(crate::master::hf::HfState::new()),
         }

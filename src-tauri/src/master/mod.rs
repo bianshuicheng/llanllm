@@ -1,11 +1,13 @@
 //! 主控端入口：Tauri 应用、命令注册、后台任务。
 
+pub mod ai_tools;
 pub mod ctl_server;
 pub mod cuda;
 pub mod discovery;
 pub mod export;
 pub mod hf;
 pub mod llama;
+pub mod mcp_api;
 pub mod models;
 pub mod pairing;
 pub mod state;
@@ -85,6 +87,8 @@ pub fn run() {
                 handle.clone(),
                 state.clone(),
             ));
+            // 本机只读 MCP 接口（127.0.0.1 随机端口 + 随机令牌；不开放到局域网）
+            tauri::async_runtime::spawn(mcp_api::run(handle.clone(), state.clone()));
             // 过期 PIN 清理
             tauri::async_runtime::spawn(pairing::run_pin_sweeper(
                 handle.clone(),
@@ -151,6 +155,12 @@ pub fn run() {
             cuda::cuda_local_remove,
             cuda::cuda_local_clear_cache,
             cuda::cuda_relay_to_node,
+            ai_tools::ai_connection_info,
+            ai_tools::ai_test_model_api,
+            ai_tools::ai_test_mcp,
+            ai_tools::pick_mcp_config_file,
+            ai_tools::mcp_config_preview,
+            ai_tools::llama_restart,
             set_compute_mode,
             get_mcp_config,
             set_mcp_config,
@@ -310,15 +320,20 @@ pub fn import_model_dialog(
         Some(f) => file_path_to_string(f),
         None => return Err("已取消".into()),
     };
-    models::import_model(&state, &path)
+    let row = models::import_model(&state, &path)?;
+    emit_models_changed(&app, "imported", Some(&row.id));
+    Ok(row)
 }
 
 #[tauri::command]
 pub fn import_model(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     path: String,
 ) -> Result<crate::common::db::ModelRow, String> {
-    models::import_model(&state, &path)
+    let row = models::import_model(&state, &path)?;
+    emit_models_changed(&app, "imported", Some(&row.id));
+    Ok(row)
 }
 
 #[tauri::command]
@@ -326,7 +341,19 @@ pub fn list_models(state: State<'_, Arc<AppState>>) -> Vec<crate::common::db::Mo
     models::list_models(&state)
 }
 
-fn file_path_to_string(f: tauri_plugin_dialog::FilePath) -> String {
+fn emit_models_changed(app: &AppHandle, reason: &str, id: Option<&str>) {
+    app.emit(
+        "models-changed",
+        serde_json::json!({
+            "reason": reason,
+            "model_id": id,
+            "at": chrono::Utc::now().timestamp(),
+        }),
+    )
+    .ok();
+}
+
+pub(crate) fn file_path_to_string(f: tauri_plugin_dialog::FilePath) -> String {
     match f {
         tauri_plugin_dialog::FilePath::Url(u) => u.to_string(),
         tauri_plugin_dialog::FilePath::Path(p) => p.to_string_lossy().into_owned(),
@@ -350,25 +377,32 @@ pub fn relocate_model_dialog(
         Some(f) => file_path_to_string(f),
         None => return Err("已取消".into()),
     };
-    models::relocate_model(&state, &id, &path)
+    let row = models::relocate_model(&state, &id, &path)?;
+    emit_models_changed(&app, "relocated", Some(&id));
+    Ok(row)
 }
 
 #[tauri::command]
 pub fn relocate_model(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     id: String,
     new_path: String,
 ) -> Result<crate::common::db::ModelRow, String> {
-    models::relocate_model(&state, &id, &new_path)
+    let row = models::relocate_model(&state, &id, &new_path)?;
+    emit_models_changed(&app, "relocated", Some(&id));
+    Ok(row)
 }
 
 #[tauri::command]
 pub fn remove_model(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     id: String,
     delete_file: bool,
 ) -> Result<String, String> {
     models::remove_model(&state, &id, delete_file)?;
+    emit_models_changed(&app, "removed", Some(&id));
     Ok(if delete_file {
         "已删除记录与文件".into()
     } else {
@@ -383,11 +417,13 @@ pub fn get_models_dir(state: State<'_, Arc<AppState>>) -> String {
 
 #[tauri::command]
 pub fn set_models_dir(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     new_dir: String,
     move_files: bool,
 ) -> Result<serde_json::Value, String> {
     let moved = models::change_models_dir(&state, &new_dir, move_files)?;
+    emit_models_changed(&app, "models_dir", None);
     Ok(serde_json::json!({
         "moved": moved,
         "dir": new_dir,

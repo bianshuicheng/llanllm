@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { onActivated, onDeactivated, onMounted, onUnmounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { api } from "../../api";
+import { api, listenEvent } from "../../api";
 import { fmtBytes, fmtPct, type ModelRow } from "../../types";
 
 const models = ref<ModelRow[]>([]);
@@ -115,16 +115,22 @@ async function importByPath() {
   }
 }
 
+let refreshInFlight: Promise<void> | null = null;
 async function refresh() {
-  loading.value = true;
-  try {
-    models.value = await api.listModels();
-    modelsDir.value = await api.getModelsDir();
-  } catch (e) {
-    ElMessage.error(`获取模型列表失败：${e}`);
-  } finally {
-    loading.value = false;
-  }
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    loading.value = true;
+    try {
+      models.value = await api.listModels();
+      modelsDir.value = await api.getModelsDir();
+    } catch (e) {
+      ElMessage.error(`获取模型列表失败：${e}`);
+    } finally {
+      loading.value = false;
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
 }
 
 async function importModel() {
@@ -192,13 +198,51 @@ async function openDir() {
   }
 }
 
+let isActive = false;
+let dirtyModels = false;
+let unlistenModels: (() => void) | null = null;
+let onFocus: (() => void) | null = null;
+
+function startHfPoll() {
+  stopHfPoll();
+  hfTimer = window.setInterval(pollHf, 1000);
+}
+function stopHfPoll() {
+  if (hfTimer) window.clearInterval(hfTimer);
+  hfTimer = undefined;
+}
+
 onMounted(() => {
   refresh();
-  hfTimer = window.setInterval(pollHf, 1000);
+  listenEvent("models-changed", () => {
+    if (isActive) refresh();
+    else dirtyModels = true;
+    if (isActive) pollHf();
+  }).then((u) => (unlistenModels = u));
+  onFocus = () => {
+    if (isActive) refresh();
+  };
+  window.addEventListener("focus", onFocus);
 });
-
+onActivated(() => {
+  isActive = true;
+  if (dirtyModels) {
+    dirtyModels = false;
+    refresh();
+  }
+  pollHf();
+  startHfPoll();
+});
+onDeactivated(() => {
+  isActive = false;
+  stopHfPoll();
+});
 onUnmounted(() => {
-  if (hfTimer) window.clearInterval(hfTimer);
+  stopHfPoll();
+  unlistenModels?.();
+  unlistenModels = null;
+  if (onFocus) window.removeEventListener("focus", onFocus);
+  onFocus = null;
 });
 </script>
 

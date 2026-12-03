@@ -1,26 +1,51 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onActivated, onDeactivated, onMounted, onUnmounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { api } from "../../api";
+import { api, listenEvent } from "../../api";
 import type { NodeView } from "../../types";
 
 const masterCache = ref<{ bytes: number; path: string; human: string } | null>(null);
 const nodes = ref<NodeView[]>([]);
 const nodeCache = ref<Record<string, string>>({});
 const busy = ref<Record<string, boolean>>({});
+const masterAt = ref<number | null>(null);
+const nodesAt = ref<number | null>(null);
+const nodeAt = ref<Record<string, number>>({});
+let refreshInFlight: Promise<void> | null = null;
 
 async function refresh() {
-  try {
-    masterCache.value = await api.masterCacheInfo();
-    nodes.value = (await api.getNodes()).filter((n) => n.paired);
-  } catch (e) {
-    ElMessage.error(`刷新失败：${e}`);
-  }
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    try {
+      const [mc, ns] = await Promise.all([api.masterCacheInfo(), api.getNodes()]);
+      masterCache.value = mc;
+      masterAt.value = Date.now();
+      nodes.value = ns.filter((n) => n.paired);
+      nodesAt.value = Date.now();
+    } catch (e) {
+      ElMessage.error(`刷新失败：${e}`);
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
 }
 
-async function refreshNodeCache(n: NodeView) {
+async function refreshOnlineCaches(concurrency = 3) {
+  const list = nodes.value.filter((n) => n.online);
+  let idx = 0;
+  const worker = async () => {
+    while (idx < list.length) {
+      const n = list[idx++];
+      await refreshNodeCache(n, true);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, worker));
+}
+
+async function refreshNodeCache(n: NodeView, silent = false) {
   if (!n.online) {
-    ElMessage.warning(`节点「${n.hostname}」离线，无法查询`);
+    if (!silent) ElMessage.warning(`节点「${n.hostname}」离线，无法查询`);
     return;
   }
   busy.value = { ...busy.value, [n.id]: true };
@@ -30,11 +55,16 @@ async function refreshNodeCache(n: NodeView) {
       ...nodeCache.value,
       [n.id]: fmt(res.bytes),
     };
+    nodeAt.value = { ...nodeAt.value, [n.id]: Date.now() };
   } catch (e) {
-    ElMessage.error(`查询「${n.hostname}」缓存失败：${e}`);
+    if (!silent) ElMessage.error(`查询「${n.hostname}」缓存失败：${e}`);
   } finally {
     busy.value = { ...busy.value, [n.id]: false };
   }
+}
+
+function fmtSample(ts: number | null | undefined): string {
+  return ts ? new Date(ts).toLocaleTimeString("zh-CN") : "";
 }
 
 function fmt(n: number): string {
@@ -83,14 +113,21 @@ async function clearAllNodes() {
       "清理全部被控缓存",
       { type: "warning" },
     );
+    let ok = 0;
+    let failed = 0;
+    const offline = nodes.value.filter((x) => !x.online).length;
     for (const n of nodes.value.filter((x) => x.online)) {
       try {
         await api.clearNodeCache(n.id);
+        ok += 1;
+        nodeCache.value = { ...nodeCache.value, [n.id]: "0 B" };
+        nodeAt.value = { ...nodeAt.value, [n.id]: Date.now() };
       } catch (e) {
+        failed += 1;
         ElMessage.error(`「${n.hostname}」清理失败：${e}`);
       }
     }
-    ElMessage.success("全部在线被控端缓存已清理");
+    ElMessage.success(`批量清理完成：成功 ${ok} 台，失败 ${failed} 台，离线跳过 ${offline} 台`);
     refresh();
   } catch {
     /* 取消 */
@@ -99,7 +136,28 @@ async function clearAllNodes() {
 
 // —— 导出功能已移至「节点管理」页（评审 #4：添加电脑的入口应在节点列表） ——
 
-onMounted(refresh);
+let isActive = false;
+let unlistenNodes: (() => void) | null = null;
+onMounted(() => {
+  refresh();
+  listenEvent("nodes-changed", (list) => {
+    if (!isActive) return;
+    nodes.value = (list as NodeView[]).filter((n) => n.paired);
+    nodesAt.value = Date.now();
+  }).then((u) => (unlistenNodes = u));
+});
+onActivated(() => {
+  isActive = true;
+  refresh();
+  refreshOnlineCaches();
+});
+onDeactivated(() => {
+  isActive = false;
+});
+onUnmounted(() => {
+  unlistenNodes?.();
+  unlistenNodes = null;
+});
 </script>
 
 <template>
@@ -117,6 +175,7 @@ onMounted(refresh);
           <template #header>主控本地缓存</template>
           <div class="cache-path">{{ masterCache?.path || "-" }}</div>
           <div class="cache-size">占用：{{ masterCache?.human || "-" }}</div>
+          <div class="hint">最后采样：{{ masterAt ? new Date(masterAt).toLocaleString("zh-CN") : "尚未成功" }}</div>
           <div style="margin-top: 12px">
             <el-button type="danger" plain @click="clearMaster">清理主控缓存</el-button>
             <el-button @click="refresh">刷新</el-button>
@@ -144,6 +203,9 @@ onMounted(refresh);
             <el-table-column label="缓存占用" min-width="110">
               <template #default="{ row }">
                 {{ nodeCache[row.id] || "未查询" }}
+                <div v-if="nodeAt[row.id]" class="hint">
+                  {{ fmtSample(nodeAt[row.id]) }}{{ row.online ? "" : "（离线，可能过期）" }}
+                </div>
               </template>
             </el-table-column>
             <el-table-column label="操作" width="170">
