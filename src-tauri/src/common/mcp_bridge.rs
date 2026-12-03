@@ -92,7 +92,7 @@ fn http_get(cfg: &BridgeConfig, path: &str) -> Result<Value, String> {
     let mut buf = Vec::new();
     stream
         .read_to_end(&mut buf)
-        .map_err(|e| format!("读取本地接口失败：{e}"))?;
+        .map_err(|e| format!("读取本地接口失败：{e}（主控可能已退出；请重启主控台后重试）"))?;
     let text = String::from_utf8_lossy(&buf);
     let (head, body) = text
         .split_once("\r\n\r\n")
@@ -133,6 +133,7 @@ fn fmt_unknown(v: Option<&Value>) -> String {
     match v {
         Some(Value::Null) | None => "未知（未上报）".into(),
         Some(Value::String(s)) if s.is_empty() => "未知（未上报）".into(),
+        Some(Value::String(s)) => s.clone(),
         Some(x) => x.to_string(),
     }
 }

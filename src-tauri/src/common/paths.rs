@@ -24,6 +24,12 @@ pub fn app_id() -> &'static str {
 
 /// %LOCALAPPDATA%/<app_id>/
 pub fn app_dir() -> PathBuf {
+    // 便携/联调/自动化测试可覆盖；正式运行使用系统用户数据目录
+    if let Ok(p) = std::env::var("LLAN_APP_DIR") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| std::env::temp_dir())
         .join(app_id())

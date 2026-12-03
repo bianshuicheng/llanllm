@@ -21,25 +21,15 @@ pub struct McpApiInfo {
     pub error: Option<String>,
 }
 
-pub async fn run(app: AppHandle, state: Arc<AppState>) {
-    let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
-        Ok(l) => l,
-        Err(e) => {
-            let info = McpApiInfo {
-                port: 0,
-                config_path: crate::common::mcp_bridge::bridge_config_path()
-                    .to_string_lossy()
-                    .into_owned(),
-                started_at: now_secs(),
-                protocol: MCP_PROTOCOL_VERSION.into(),
-                error: Some(format!("绑定本机 MCP 接口失败：{e}")),
-            };
-            app.emit("mcp-api-status", info.clone()).ok();
-            *state.mcp_api.lock().unwrap() = Some(info);
-            return;
-        }
-    };
-    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+/// 绑定本机随机端口、写配置并启动只读接口；供 GUI 与 `--mcp-api-serve` 复用。
+pub async fn start(state: Arc<AppState>) -> Result<McpApiInfo, String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| format!("绑定本机 MCP 接口失败：{e}"))?;
+    let port = listener
+        .local_addr()
+        .map(|a| a.port())
+        .map_err(|e| e.to_string())?;
     let token = hex::encode(crate::common::crypto::random_bytes(32));
     let cfg = BridgeConfig {
         port,
@@ -49,21 +39,40 @@ pub async fn run(app: AppHandle, state: Arc<AppState>) {
         started_at: now_secs(),
     };
     let config_path = crate::common::mcp_bridge::bridge_config_path();
-    let err = write_bridge_config(&cfg).err();
-    if let Some(e) = &err {
-        eprintln!("[mcp] {e}");
-    }
+    write_bridge_config(&cfg)?;
     let info = McpApiInfo {
         port,
         config_path: config_path.to_string_lossy().into_owned(),
         started_at: cfg.started_at,
         protocol: MCP_PROTOCOL_VERSION.into(),
-        error: err,
+        error: None,
     };
     *state.mcp_api.lock().unwrap() = Some(info.clone());
-    app.emit("mcp-api-status", info).ok();
+    tokio::spawn(serve_loop(listener, state, token));
     eprintln!("[mcp] 本机只读接口 127.0.0.1:{port}（令牌仅写入本机数据目录）");
-    serve_loop(listener, state, token).await;
+    Ok(info)
+}
+
+pub async fn run(app: AppHandle, state: Arc<AppState>) {
+    match start(state.clone()).await {
+        Ok(info) => {
+            app.emit("mcp-api-status", info).ok();
+        }
+        Err(e) => {
+            eprintln!("[mcp] {e}");
+            let info = McpApiInfo {
+                port: 0,
+                config_path: crate::common::mcp_bridge::bridge_config_path()
+                    .to_string_lossy()
+                    .into_owned(),
+                started_at: now_secs(),
+                protocol: MCP_PROTOCOL_VERSION.into(),
+                error: Some(e),
+            };
+            *state.mcp_api.lock().unwrap() = Some(info.clone());
+            app.emit("mcp-api-status", info).ok();
+        }
+    }
 }
 
 /// 接受循环（抽出来便于单测直接启动真实 HTTP 处理逻辑）。
