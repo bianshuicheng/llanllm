@@ -141,8 +141,9 @@ pub fn parse_list_devices(text: &str) -> Vec<BackendDevice> {
         if name.is_empty() {
             continue;
         }
+        // 名字里可能先出现 (R)/(TM)，显存括号在最后：必须用 rfind
         let (vram, free) = rest
-            .find('(')
+            .rfind('(')
             .map(|p| parse_mib_pair(&rest[p..]))
             .unwrap_or((None, None));
         out.push(BackendDevice { backend, index, name, vram_mb: vram, vram_free_mb: free });
