@@ -202,7 +202,7 @@ impl AgentCuda {
         manifest: CudaManifest,
         cancel: Arc<AtomicBool>,
     ) {
-        state.conn_log("开始下载 CUDA 组件（主控触发，节点直连下载源）".into());
+        state.conn_log("开始下载 CUDA 组件（主控触发，节点直连下载源）");
         let t2 = Arc::clone(&self);
         let dl = comp
             .download_package(&manifest, &cancel, move |p: DownloadProgress| {
@@ -256,7 +256,7 @@ impl AgentCuda {
                 t.state = "done".into();
                 t.pending_activation = false;
                 t.message = Some("CUDA 组件已安装并通过探测；重启 rpc-server 后生效".into());
-                state.conn_log("CUDA 组件安装完成（运行时探测通过）；等待 rpc-server 重启".into());
+                state.conn_log("CUDA 组件安装完成（运行时探测通过）；等待 rpc-server 重启");
             }
             Ok(InstallOutcome::PendingActivation) => {
                 t.state = "pending".into();
@@ -264,7 +264,7 @@ impl AgentCuda {
                 t.message = Some(
                     "组件已下载并校验；rpc-server 正在运行，待空闲后由主控点击「激活」".into(),
                 );
-                state.conn_log("CUDA 组件已下载校验，rpc-server 运行中，等待激活".into());
+                state.conn_log("CUDA 组件已下载校验，rpc-server 运行中，等待激活");
             }
             Err(e) => {
                 t.state = "failed".into();
@@ -284,7 +284,7 @@ impl AgentCuda {
             f.store(true, Ordering::Relaxed);
         }
         self.abort_relay("已取消接收（断点保留）");
-        state.conn_log("主控取消了 CUDA 组件任务（断点保留可续传）".into());
+        state.conn_log("主控取消了 CUDA 组件任务（断点保留可续传）");
         "已请求取消（断点保留可续传）".into()
     }
 
@@ -313,7 +313,7 @@ impl AgentCuda {
         t.state = "done".into();
         t.pending_activation = false;
         t.message = Some("CUDA 组件已激活；重启 rpc-server 后生效".into());
-        state.conn_log("CUDA 组件已激活（运行时探测通过）".into());
+        state.conn_log("CUDA 组件已激活（运行时探测通过）");
         Ok("CUDA 组件已激活；重启 rpc-server 后生效".into())
     }
 
@@ -385,6 +385,7 @@ impl AgentCuda {
                 kind: "relay".into(),
                 bytes: offset,
                 total: manifest.size,
+                speed_bps: 0,
                 state: "relaying".into(),
                 message: Some("主控正在传送 CUDA 组件".into()),
                 pending_activation: false,
@@ -449,7 +450,7 @@ impl AgentCuda {
             ));
         }
         drop(session.file);
-        state.conn_log("CUDA 组件接收完成，正在校验 SHA-256".into());
+        state.conn_log("CUDA 组件接收完成，正在校验 SHA-256");
         let hash = sha256_file(&session.path).map_err(|e| format!("校验失败：{e}"))?;
         if !hash.eq_ignore_ascii_case(&manifest.sha256) {
             let _ = std::fs::remove_file(&session.path);
