@@ -96,11 +96,6 @@ impl CudaManager {
         }
     }
 
-    fn task_reset(&self) {
-        *self.task.lock().unwrap() = CudaTask::default();
-        *self.cancel.lock().unwrap() = None;
-    }
-
     pub fn local_status(&self, state: &AppState) -> CudaLocalView {
         let component = Self::component().ok();
         let manifest = component

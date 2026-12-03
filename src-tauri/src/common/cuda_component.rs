@@ -264,11 +264,17 @@ impl CudaComponent {
         if present.is_empty() {
             return rep;
         }
-        // 全部存在且哈希一致 → 复用（典型：从 v0.1.15/16 覆盖升级，旧内置文件仍在）
-        if present.len() == names.len()
-            && names.iter().all(|n| self.file_matches(&m, n))
+        // 清单内文件全部存在且哈希一致 → 复用（典型：从 v0.1.15/16 覆盖升级，旧内置文件仍在）
+        if m.files.iter().all(|f| self.runtime_dir.join(&f.name).exists())
+            && m.files.iter().all(|f| self.file_matches(&m, &f.name))
         {
             if self.write_marker(&m).is_ok() {
+                // 清单外的旧 CUDA 文件（如 cudart64）不参与加载，顺手清掉避免混淆
+                for n in LEGACY_CUDA_FILES {
+                    if !m.files.iter().any(|f| f.name == *n) {
+                        let _ = std::fs::remove_file(self.runtime_dir.join(n));
+                    }
+                }
                 rep.adopted = true;
                 rep.note = Some("检测到与当前清单完全一致的旧版 CUDA 文件，已复用（无需下载）".into());
                 return rep;
@@ -750,14 +756,50 @@ fn now_secs() -> i64 {
 }
 
 pub fn free_space(path: &Path) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        // 目录可能尚未创建（下载缓存目录）：向上找到存在的祖先
+        let mut p = path;
+        while !p.exists() {
+            match p.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => p = parent,
+                _ => break,
+            }
+        }
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut avail as *mut u64),
+                Some(&mut total as *mut u64),
+                Some(&mut free as *mut u64),
+            )
+            .is_ok()
+        };
+        if ok && avail > 0 {
+            return avail;
+        }
+    }
+    // 非 Windows / API 失败的兜底
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    disks
-        .iter()
-        .filter(|d| target.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(|d| d.available_space())
-        .unwrap_or(0)
+    let mut best = None;
+    for d in disks.iter() {
+        if target.starts_with(d.mount_point()) {
+            let score = d.mount_point().as_os_str().len();
+            if best.map(|(s, _)| score > s).unwrap_or(true) {
+                best = Some((score, d.available_space()));
+            }
+        }
+    }
+    best.map(|(_, a)| a)
+        .unwrap_or_else(|| disks.iter().map(|d| d.available_space()).max().unwrap_or(0))
 }
 
 fn dir_size(p: &Path) -> u64 {
