@@ -7,7 +7,7 @@
 - **[待验证]**：本轮改动已完成代码，但尚未在真实硬件/CI 上跑过
 
 > 本轮开发环境没有安装 Rust/Node 工具链，本地无法执行 `cargo test` / `vite build`；
-> 回归测试与构建由 GitHub Actions 执行，结果以 CI 运行结论为准（见文末）。
+> 回归测试与前端构建已由新增的 GitHub Actions `CI` 工作流执行并通过（见文末）。
 
 ## 1. 选卡：两层设备映射
 
@@ -94,14 +94,22 @@ cargo test --manifest-path src-tauri/Cargo.toml --features master --test exporte
 
 ## 6. CI 构建
 
-- 工作流：`.github/workflows/release.yml`
-- 触发：main 推送 / 手动 `workflow_dispatch`
-- 状态：**待运行**（本地无 Rust/Node 工具链；未执行 `cargo test` 与安装包构建）
+### 单元测试 / 前端构建（已通过）
 
-CI 结果（运行后补充）：
+- 工作流：`.github/workflows/ci.yml`（push main / PR / 手动）
+- 运行：[47054800321](https://github.com/bianshuicheng/llanllm/actions/runs/47054800321)
+- 提交：`fe3cb2d`
+- 结果：`master` 64 passed / `agent` 58 passed / 0 failed；`vite build` 成功。
+- 说明：第一轮 CI（`4398806`）暴露 3 个编译错误与 4 个逻辑错误，
+  已修复并复跑通过（进度舍入、GGUF KV 解析、同名双卡 LUID 匹配、核显回退说明）。
 
-- [ ] `cargo test`（master + agent）通过
-- [ ] 前端 `vite build` 通过
+- [x] `cargo test`（master + agent）通过
+- [x] 前端 `vite build` 通过
+
+### 安装包构建 / 真实安装 E2E（发布 tag 后执行）
+
+- 工作流：`.github/workflows/release.yml`（tag `v*`）
+- 状态：**待运行**（tag `v0.1.15`）
 - [ ] 主控/被控安装包构建通过
 - [ ] 真实安装 E2E（注入 → 静默安装 → config.json → 卸载）通过
 - [ ] 体积预算通过（1900MB / 1000MB）
