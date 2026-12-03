@@ -308,7 +308,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --features master --test exporte
 
 MCP（客户端：Cursor；路径取当前安装位置，应用运行时自动替换为实际 exe 路径）：
 
-```text
+````text
 请帮我把 llanllm 主控台添加到「Cursor（mcpServers）」，让我可以直接问“哪些节点在线、当前模型是否就绪”。
 
 这是本机生成的 MCP 配置：
@@ -329,7 +329,7 @@ MCP（客户端：Cursor；路径取当前安装位置，应用运行时自动�
 成功标准：工具列表中出现 llan_master_status / llan_nodes_summary / llan_last_error / llan_models，且调用返回 isError=false。
 
 如果你不能修改配置文件，请给出准确的图形界面步骤和可粘贴配置；不要猜测配置文件位置。该 MCP 只读，不提供执行命令、改防火墙或升级节点。
-```
+````
 
 模型 API（客户端：Cursor；客户端位于另一台局域网电脑）：
 
