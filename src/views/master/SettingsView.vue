@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onMounted, onUnmounted, ref } from "vue";
+import { computed, onActivated, onMounted, onUnmounted, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, listenEvent } from "../../api";
 import {
@@ -190,6 +190,13 @@ const modelPrompt = computed(() => {
     NL +
     "如果客户端不支持自定义 OpenAI 兼容供应商，请说明支持条件；不要假设普通云端聊天网页可以直接访问我电脑上的地址。"
   );
+});
+
+watch(sameMachine, () => {
+  const urls = (ai.value?.model_api.base_urls || []).filter((x) => sameMachine.value || !x.local_only);
+  if (!urls.some((x) => x.url === modelAddr.value)) {
+    modelAddr.value = urls[0]?.url || "";
+  }
 });
 
 async function refreshAi() {
@@ -580,6 +587,10 @@ function toggleDark(v: boolean) {
 }
 
 let unlisteners: (() => void)[] = [];
+const onWinFocus = () => {
+  refreshCuda();
+  refreshAi();
+};
 onMounted(async () => {
   refresh();
   refreshCuda();
@@ -590,6 +601,7 @@ onMounted(async () => {
     refreshCuda();
     refreshAi();
   }).then((u) => unlisteners.push(u));
+  window.addEventListener("focus", onWinFocus);
   dark.value = localStorage.getItem("llanllm-dark") === "1";
   document.documentElement.classList.toggle("dark", dark.value);
   try {
@@ -620,6 +632,7 @@ onActivated(() => {
 onUnmounted(() => {
   unlisteners.forEach((u) => u());
   unlisteners = [];
+  window.removeEventListener("focus", onWinFocus);
 });
 </script>
 

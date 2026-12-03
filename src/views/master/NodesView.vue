@@ -19,7 +19,10 @@ const pairingNodeId = ref("");
 let unlisteners: Array<() => void> = [];
 let pollTimer: number | undefined;
 
+let refreshInFlight: Promise<void> | null = null;
 async function refresh(silent = false) {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
   if (!silent) loading.value = true;
   try {
     nodes.value = await api.getNodes();
@@ -40,6 +43,12 @@ async function refresh(silent = false) {
     if (!silent) ElMessage.error(`获取节点失败：${e}`);
   } finally {
     if (!silent) loading.value = false;
+  }
+  })();
+  try {
+    await refreshInFlight;
+  } finally {
+    refreshInFlight = null;
   }
 }
 
@@ -200,8 +209,14 @@ function startMainPoll() {
   if (pollTimer) window.clearInterval(pollTimer);
   pollTimer = window.setInterval(() => refresh(true), 2000);
 }
+const onWinFocus = () => {
+  refresh(true);
+  const d = detail.value;
+  if (d) loadDetailCuda(d);
+};
 onMounted(async () => {
   await refresh();
+  window.addEventListener("focus", onWinFocus);
   // 轮询兜底（事件在某些环境下不可靠；仅页面激活时运行）
   startMainPoll();
   unlisteners.push(
@@ -256,6 +271,7 @@ onDeactivated(() => {
   stopCudaPoll();
 });
 onUnmounted(() => {
+  window.removeEventListener("focus", onWinFocus);
   stopCudaPoll();
   if (pollTimer) window.clearInterval(pollTimer);
   unlisteners.forEach((u) => u());
@@ -287,6 +303,14 @@ function stopCudaPoll() {
 
 function openDetail(n: NodeView) {
   detailId.value = n.id;
+  // 切换节点时先清空上一个节点的数据，避免 A 的旧值短暂显示在 B 下
+  detailGpu.value = null;
+  detailGpuError.value = "";
+  detailGpuAt.value = null;
+  detailCuda.value = null;
+  detailCudaError.value = "";
+  detailCudaAt.value = null;
+  detailAutostart.value = null;
   const cur = detail.value;
   if (!cur) return;
   loadDetailGpu(cur);

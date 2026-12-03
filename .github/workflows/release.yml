@@ -169,6 +169,8 @@ jobs:
           if (-not (Test-Path "src-tauri/target/release/llanllm-mcp.exe")) { throw "llanllm-mcp build missing" }
           Copy-Item src-tauri/target/release/llanllm-mcp.exe src-tauri/binaries/runtime-master/llan-mcp.exe
           Get-Item src-tauri/binaries/runtime-master/llan-mcp.exe | Select-Object Name, Length
+          # 真实进程冒烟：mock 主控本地接口 + stdio MCP 握手/工具枚举/只读调用/离线提示
+          python -I scripts/mcp_adapter_smoke.py src-tauri/binaries/runtime-master/llan-mcp.exe
 
       - name: Build agent installer (template for master)
         run: npm run build:agent

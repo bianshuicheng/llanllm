@@ -138,8 +138,15 @@ async function clearAllNodes() {
 
 let isActive = false;
 let unlistenNodes: (() => void) | null = null;
+const onWinFocus = () => {
+  if (isActive) {
+    refresh();
+    refreshOnlineCaches();
+  }
+};
 onMounted(() => {
   refresh();
+  window.addEventListener("focus", onWinFocus);
   listenEvent("nodes-changed", (list) => {
     if (!isActive) return;
     nodes.value = (list as NodeView[]).filter((n) => n.paired);
@@ -157,6 +164,7 @@ onDeactivated(() => {
 onUnmounted(() => {
   unlistenNodes?.();
   unlistenNodes = null;
+  window.removeEventListener("focus", onWinFocus);
 });
 </script>
 
