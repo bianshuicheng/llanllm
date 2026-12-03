@@ -260,19 +260,9 @@ mod tests {
             .await
             .expect("connect");
         let auth = token
-            .map(|t| format!("X-LLan-Token: {t}
-
-"))
+            .map(|t| format!("X-LLan-Token: {t}\r\n"))
             .unwrap_or_default();
-        let req = format!("GET {path} HTTP/1.1
-
-Host: 127.0.0.1
-
-{auth}Connection: close
-
-
-
-");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n");
         s.write_all(req.as_bytes()).await.unwrap();
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await.unwrap();
