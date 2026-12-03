@@ -63,14 +63,18 @@ pub async fn run(app: AppHandle, state: Arc<AppState>) {
     *state.mcp_api.lock().unwrap() = Some(info.clone());
     app.emit("mcp-api-status", info).ok();
     eprintln!("[mcp] 本机只读接口 127.0.0.1:{port}（令牌仅写入本机数据目录）");
+    serve_loop(listener, state, token).await;
+}
 
+/// 接受循环（抽出来便于单测直接启动真实 HTTP 处理逻辑）。
+pub(crate) async fn serve_loop(listener: TcpListener, state: Arc<AppState>, token: String) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
         let st = state.clone();
         let t = token.clone();
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             let _ = handle(stream, st, &t).await;
         });
     }
@@ -244,4 +248,70 @@ fn models_body(state: &AppState) -> serde_json::Value {
         "source": "llanllm 主控本地接口（不含文件路径）",
         "models": models,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn get(port: u16, path: &str, token: Option<&str>) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let auth = token
+            .map(|t| format!("X-LLan-Token: {t}
+
+"))
+            .unwrap_or_default();
+        let req = format!("GET {path} HTTP/1.1
+
+Host: 127.0.0.1
+
+{auth}Connection: close
+
+
+
+");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let code = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let body = text.split_once("
+
+
+
+").map(|x| x.1.to_string()).unwrap_or_default();
+        (code, body)
+    }
+
+    #[tokio::test]
+    async fn local_api_requires_token_and_returns_sampled_status() {
+        let dir = std::env::temp_dir().join(format!("llan-mcp-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::common::db::Db::open(&dir.join("master.db")).unwrap();
+        let state = Arc::new(AppState::new(db));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_loop(listener, state, "tok".into()));
+
+        let (code, _) = get(port, "/status", None).await;
+        assert_eq!(code, 401);
+        let (code, body) = get(port, "/status", Some("tok")).await;
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["source"], "llanllm 主控本地接口");
+        assert!(v["sampled_at"].as_i64().unwrap() > 0);
+        let (code2, body2) = get(port, "/nodes", Some("tok")).await;
+        assert_eq!(code2, 200);
+        let n: serde_json::Value = serde_json::from_str(&body2).unwrap();
+        assert!(n["nodes"].is_array());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
