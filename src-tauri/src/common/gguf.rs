@@ -51,10 +51,12 @@ pub fn read_meta(path: &std::path::Path) -> Option<GgufMeta> {
         }
         let ty = u32::from_le_bytes(t);
         match ty {
-            0 => skip(&mut r, 1),
-            1 => skip(&mut r, 1),
-            2 => skip(&mut r, 2),
-            3 => skip(&mut r, 2),
+            0 | 1 => {
+                skip(&mut r, 1).ok()?;
+            }
+            2 | 3 => {
+                skip(&mut r, 2).ok()?;
+            }
             4 => {
                 let mut b = [0u8; 4];
                 if r.read_exact(&mut b).is_err() {
@@ -62,13 +64,14 @@ pub fn read_meta(path: &std::path::Path) -> Option<GgufMeta> {
                 }
                 capture(&mut meta, &key, u32::from_le_bytes(b) as u64);
             }
-            5 => skip(&mut r, 4),
-            6 => skip(&mut r, 4),
-            7 => skip(&mut r, 1),
+            5 | 6 => {
+                skip(&mut r, 4).ok()?;
+            }
+            7 => {
+                skip(&mut r, 1).ok()?;
+            }
             8 => {
-                if read_string(&mut r).is_err() {
-                    return Some(meta);
-                }
+                read_string(&mut r).ok()?;
             }
             9 => {
                 let mut b = [0u8; 4];
@@ -101,8 +104,9 @@ pub fn read_meta(path: &std::path::Path) -> Option<GgufMeta> {
                 }
                 capture(&mut meta, &key, u64::from_le_bytes(b));
             }
-            11 => skip(&mut r, 8),
-            12 => skip(&mut r, 8),
+            11 | 12 => {
+                skip(&mut r, 8).ok()?;
+            }
             _ => return Some(meta),
         }
     }

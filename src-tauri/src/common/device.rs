@@ -432,7 +432,7 @@ pub fn resolve_choice(
                         None
                     };
                     return DeviceResolution {
-                        device: Some(d.clone()),
+                        device: Some((*d).clone()),
                         adapter: match_adapter(d, adapters),
                         mode: "pinned".into(),
                         requested: format!(
@@ -598,7 +598,7 @@ mod tests {
             BackendDevice { backend: "CUDA".into(), index: 0, name: "NVIDIA GeForce RTX 4090".into(), vram_mb: Some(12282), vram_free_mb: None },
             BackendDevice { backend: "CUDA".into(), index: 1, name: "NVIDIA GeForce RTX 4090".into(), vram_mb: Some(24564), vram_free_mb: None },
         ];
-        let choice = DeviceChoice::pinned_to(a1, Some("CUDA".into()));
+        let choice = DeviceChoice::pinned_to(a1.clone(), Some("CUDA".into()));
         let r = resolve_choice(&choice, &devs, &[a1, a2], 1000, None);
         assert_eq!(r.device.unwrap().index, 1, "24G 卡对应 vram=24564 的设备");
     }
