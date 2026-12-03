@@ -14,11 +14,6 @@ path = "src/bin/master.rs"
 required-features = ["master"]
 
 [[bin]]
-name = "llanllm-mcp"
-path = "src/bin/mcp.rs"
-required-features = ["master"]
-
-[[bin]]
 name = "llanllm-agent"
 path = "src/bin/agent.rs"
 required-features = ["agent"]

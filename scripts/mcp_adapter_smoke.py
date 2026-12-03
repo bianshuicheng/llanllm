@@ -94,10 +94,11 @@ def main() -> int:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    if len(sys.argv) != 2:
-        print("usage: mcp_adapter_smoke.py <llan-mcp.exe>", file=sys.stderr)
+    if len(sys.argv) < 2:
+        print("usage: mcp_adapter_smoke.py <adapter.exe> [args...]", file=sys.stderr)
         return 2
     exe = Path(sys.argv[1]).resolve()
+    extra_args = sys.argv[2:]
     if not exe.exists():
         print(f"missing adapter: {exe}", file=sys.stderr)
         return 2
@@ -127,7 +128,7 @@ def main() -> int:
     env["LLAN_MCP_CONFIG"] = str(cfg_dir / "mcp-bridge.json")
 
     child = subprocess.Popen(
-        [str(exe)],
+        [str(exe), *extra_args],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,

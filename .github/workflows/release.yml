@@ -162,15 +162,14 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml --features master
           cargo test --manifest-path src-tauri/Cargo.toml --features agent
 
-      - name: Build MCP adapter (stdio, master only)
+      - name: Build master binary for MCP adapter smoke
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml --features master --bin llanllm-master
+
+      - name: MCP adapter smoke (stdio mode of master exe)
         shell: pwsh
         run: |
-          cargo build --release --manifest-path src-tauri/Cargo.toml --features master --bin llanllm-mcp
-          if (-not (Test-Path "src-tauri/target/release/llanllm-mcp.exe")) { throw "llanllm-mcp build missing" }
-          Copy-Item src-tauri/target/release/llanllm-mcp.exe src-tauri/binaries/runtime-master/llan-mcp.exe
-          Get-Item src-tauri/binaries/runtime-master/llan-mcp.exe | Select-Object Name, Length
           # 真实进程冒烟：mock 主控本地接口 + stdio MCP 握手/工具枚举/只读调用/离线提示
-          python -I scripts/mcp_adapter_smoke.py src-tauri/binaries/runtime-master/llan-mcp.exe
+          python -I scripts/mcp_adapter_smoke.py src-tauri/target/release/llanllm-master.exe --mcp-stdio
 
       - name: Build agent installer (template for master)
         run: npm run build:agent

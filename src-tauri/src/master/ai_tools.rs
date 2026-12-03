@@ -10,36 +10,37 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::State;
 
-/// 随主控安装的 stdio MCP 适配器；开发模式回退到 target 同目录的构建产物。
-pub fn adapter_path() -> Option<PathBuf> {
+/// 随主控安装的 stdio MCP 适配器：
+/// 1) 正式包若带 runtime/llan-mcp.exe 优先使用；
+/// 2) 否则回退到主控自身 `--mcp-stdio` 模式（开发/精简包均可用）。
+pub fn adapter_command() -> Option<(PathBuf, Vec<String>)> {
     if let Some(rt) = crate::common::paths::runtime_dir() {
         for name in ["llan-mcp.exe", "llanllm-mcp.exe"] {
             let p = rt.join(name);
             if p.exists() {
-                return Some(p);
+                return Some((p, Vec::new()));
             }
         }
     }
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    for name in ["llan-mcp.exe", "llanllm-mcp.exe"] {
-        let p = dir.join(name);
-        if p.exists() {
-            return Some(p);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["llan-mcp.exe", "llanllm-mcp.exe"] {
+                let p = dir.join(name);
+                if p.exists() {
+                    return Some((p, Vec::new()));
+                }
+            }
         }
+        return Some((exe, vec!["--mcp-stdio".into()]));
     }
     None
-}
-
-fn local_ip_list() -> Vec<String> {
-    crate::common::sysinfo::local_ips()
 }
 
 #[tauri::command]
 pub async fn ai_connection_info(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
     let status = state.llama_status();
     let api = state.mcp_api.lock().unwrap().clone();
-    let adapter = adapter_path();
+    let adapter = adapter_command();
     let bridge_cfg = crate::common::mcp_bridge::bridge_config_path();
     let saved_mcp = state
         .db
@@ -100,9 +101,9 @@ pub async fn ai_connection_info(state: State<'_, Arc<AppState>>) -> Result<Value
         "master_name": state.master_name,
         "app_exe": std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()),
         "mcp": {
-            "adapter_path": adapter.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "adapter_path": adapter.as_ref().map(|(p, _)| p.to_string_lossy().into_owned()),
             "adapter_available": adapter.is_some(),
-            "adapter_args": [],
+            "adapter_args": adapter.as_ref().map(|(_, a)| a.clone()).unwrap_or_default(),
             "api": api,
             "config_path": bridge_cfg.to_string_lossy(),
             "config_exists": bridge_cfg.exists(),
@@ -111,7 +112,7 @@ pub async fn ai_connection_info(state: State<'_, Arc<AppState>>) -> Result<Value
             "tools": [STATUS_TOOL, NODES_TOOL, ERROR_TOOL, "llan_models"],
             "write_operations": false,
             "unavailable_reason": if adapter.is_none() {
-                Some("未找到 llan-mcp.exe（主控安装包会自带；开发模式请构建 llanllm-mcp 二进制）".to_string())
+                Some("未找到 MCP 适配器：主控可执行文件不可用".to_string())
             } else if api.as_ref().map(|a| a.error.is_some()).unwrap_or(true) {
                 Some("主控本地只读接口未就绪：请确认主控台已启动；若刚启动请稍等 1-2 秒".to_string())
             } else { None },
@@ -263,9 +264,10 @@ pub async fn ai_test_mcp(state: State<'_, Arc<AppState>>) -> Result<Value, Strin
     if state.mcp_api.lock().unwrap().is_none() {
         return Err("主控本地只读接口尚未就绪：请稍后重试或重启主控台".into());
     }
-    let adapter = adapter_path()
-        .ok_or("未找到 llan-mcp.exe：正式安装包应自带；开发模式请先构建 llanllm-mcp")?;
+    let (adapter, args) =
+        adapter_command().ok_or("未找到 MCP 适配器：主控可执行文件不可用")?;
     let mut child = std::process::Command::new(&adapter)
+        .args(&args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -500,10 +502,10 @@ mod tests {
     }
 
     #[test]
-    fn adapter_path_is_existing_when_present() {
-        if let Some(p) = adapter_path() {
+    fn adapter_command_points_to_existing_executable() {
+        if let Some((p, args)) = adapter_command() {
             assert!(p.exists());
-            assert!(p.file_name().unwrap().to_string_lossy().contains("mcp"));
+            assert!(args.is_empty() || args == vec!["--mcp-stdio".to_string()]);
         }
     }
 }
