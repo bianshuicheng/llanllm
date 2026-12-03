@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 pub mod common;
 
 #[cfg(all(not(feature = "agent"), feature = "master"))]
