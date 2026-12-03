@@ -131,10 +131,29 @@ impl RpcRunner {
     }
 
     /// 实际计算后端摘要（CUDA / Vulkan / CPU）。
+    /// 以最近一次启动打印的 "Devices:" 块为准，避免历史日志把已隐藏的后端算进来。
     pub fn backend_summary(&self) -> Option<String> {
-        let cuda = crate::common::device::parse_cuda_log_devices(
-            &self.logs.lock().unwrap().clone(),
-        );
+        let logs = self.logs.lock().unwrap().clone();
+        if logs.is_empty() {
+            return None;
+        }
+        if let Some(pos) = logs.iter().rposition(|l| l.contains("Devices:")) {
+            let raw: Vec<String> = logs[pos..]
+                .iter()
+                .map(|l| l.trim_start_matches("[rpc] ").to_string())
+                .collect();
+            let devs = crate::common::device::parse_list_devices(&raw.join("
+"));
+            if let Some(d) = devs.iter().find(|d| d.backend == "CUDA") {
+                return Some(format!("CUDA: {}", d.name));
+            }
+            if let Some(d) = devs.iter().find(|d| d.backend == "Vulkan") {
+                return Some(format!("Vulkan: {}", d.name));
+            }
+            return Some("CPU — 本次启动未暴露 GPU 设备（见诊断）".into());
+        }
+        // 老版本日志没有 Devices 块：退回按后端日志行判断
+        let cuda = crate::common::device::parse_cuda_log_devices(&logs);
         if let Some(d) = cuda.first() {
             return Some(format!("CUDA: {}", d.name));
         }
@@ -142,11 +161,8 @@ impl RpcRunner {
         if let Some((_, name)) = devs.first() {
             return Some(format!("Vulkan: {name}"));
         }
-        let logs = self.logs.lock().unwrap().clone();
-        if logs.is_empty() {
-            return None;
-        }
-        let low = logs.join("\n").to_lowercase();
+        let low = logs.join("
+").to_lowercase();
         let vk_dll_loaded = low.contains("load_backend: loaded vulkan backend");
         let cuda_dll_loaded = low.contains("load_backend: loaded cuda backend");
         if cuda_dll_loaded {
