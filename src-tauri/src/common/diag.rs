@@ -79,10 +79,12 @@ pub fn classify(lines: &[String], chosen_is_integrated: bool) -> Option<FailureD
         return None;
     }
     let endpoint = extract_endpoint(lines);
-    let node_alloc = has_any(
-        lines,
-        &["ggml_backend_rpc_buffer_type_alloc_buffer", "rpc0[", "rpc1[", "rpc2[", "rpc3["],
-    );
+    // 只有 RPC 分配失败才算节点资源不足；-lv 4 成功日志里也有 RPC0[...] buffer size。
+    let node_alloc = lines.iter().any(|l| {
+        let low = l.to_lowercase();
+        (low.contains("ggml_backend_rpc_buffer_type_alloc_buffer") && low.contains("fail"))
+            || low.contains("failed to allocate rpc")
+    });
     let oom = has_any(
         lines,
         &[
@@ -128,14 +130,26 @@ pub fn classify(lines: &[String], chosen_is_integrated: bool) -> Option<FailureD
             "ggml_backend_load",
         ],
     ) && has_any(lines, &["backend", "ggml-cuda", "ggml-vulkan", "cuda", "vulkan"]);
+    // 注意：成功日志里也有 "KV buffer size = ..." / "compute buffer size = ..."，
+    // 不能只看这些词；必须是失败短语，或出现 OOM 时才算该阶段失败。
     let kv = has_any(
         lines,
-        &["kv cache", "k-cache", "v-cache", "failed to allocate kv", "kv_cache", "cache_t"],
-    );
+        &[
+            "failed to allocate kv",
+            "failed to initialize kv",
+            "kv cache buffer allocation",
+            "error allocating kv",
+        ],
+    ) || (has_any(lines, &["kv cache", "kv_cache", "kv buffer"]) && oom);
     let compute = has_any(
         lines,
-        &["graph_reserve", "compute buffer", "ggml_gallocr", "reserve_n", "compute_buffer"],
-    );
+        &[
+            "graph_reserve: failed",
+            "failed to allocate compute",
+            "ggml_gallocr_reserve_n_impl",
+            "failed to allocate rpc",
+        ],
+    ) || (has_any(lines, &["compute buffer", "compute_buffer"]) && oom);
     let warmup = has_any(lines, &["warmup", "warm up"]);
 
     let kind = if node_alloc {
@@ -343,6 +357,35 @@ mod tests {
         let d = classify(&lines, false).expect("应识别为未知");
         assert_eq!(d.stage, "unknown");
         assert!(d.summary.contains("待确认"));
+    }
+
+    /// 真实 b12318 成功日志 + 一个无关错误：不能误判成 KV/计算缓冲阶段
+    #[test]
+    fn real_success_buffer_lines_not_misclassified() {
+        let lines = s(&[
+            "[llama] llama_kv_cache:      CUDA0 KV buffer size =    64.00 MiB",
+            "[llama] sched_reserve:      CUDA0 compute buffer size =   134.63 MiB",
+            "[llama] load_tensors: offloaded 43/43 layers to GPU",
+            "[llama] some internal error occurred",
+        ]);
+        let d = classify(&lines, false).expect("应识别为未知");
+        assert_eq!(d.stage, "unknown");
+    }
+
+    /// 真实 CUDA 显存不足：计算缓冲分配失败（设备证据行来自 -lv 4 实测）
+    #[test]
+    fn real_cuda_oom_compute_buffer() {
+        let lines = s(&[
+            "[llama] cmn  common_param:   - CUDA0   : NVIDIA GeForce RTX 5070 Laptop GPU (8123 MiB, 7013 MiB free)",
+            "[llama] llama_prepare_model_devices: using device CUDA0 (NVIDIA GeForce RTX 5070 Laptop GPU)",
+            "[llama] load_tensors: offloaded 43/43 layers to GPU",
+            "[llama] load_tensors: RPC0[10.0.0.9:50052] model buffer size =   512.00 MiB",
+            "[llama] sched_reserve: failed to allocate compute buffers",
+            "[llama] ggml_cuda: CUDA error: out of memory",
+        ]);
+        let d = classify(&lines, false).expect("应识别");
+        assert_eq!(d.stage, "compute_buffer");
+        assert_eq!(d.kind, "device");
     }
 
     #[test]

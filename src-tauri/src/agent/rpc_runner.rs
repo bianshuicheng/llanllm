@@ -87,8 +87,14 @@ impl RpcRunner {
     /// 若存在未过滤的完整枚举缓存，优先返回它（索引才是物理索引）。
     pub fn devices(&self) -> Vec<BackendDevice> {
         let logs = self.logs.lock().unwrap().clone();
-        let mut cur = crate::common::device::parse_vulkan_log_devices(&logs);
-        for d in crate::common::device::parse_cuda_log_devices(&logs) {
+        // rpc-server 启动时会打印权威的 "Devices:" 列表（CUDA0/Vulkan0…），
+        // 优先用它；后端日志行作为补充（更早出现、过滤时也可见）。
+        let mut cur = crate::common::device::parse_list_devices(&logs.join("
+"));
+        for d in crate::common::device::parse_vulkan_log_devices(&logs)
+            .into_iter()
+            .chain(crate::common::device::parse_cuda_log_devices(&logs))
+        {
             if !cur
                 .iter()
                 .any(|x| x.backend == d.backend && x.index == d.index)
@@ -184,9 +190,11 @@ impl RpcRunner {
         let cmode = crate::common::compute_mode::ComputeMode::from_i64(mode);
         let mut applied: Option<(String, usize)> = None;
         if cmode == crate::common::compute_mode::ComputeMode::Cpu {
-            // 仅 CPU：屏蔽两个 GPU 后端
+            // 仅 CPU：屏蔽两个 GPU 后端。实测空串 CUDA_VISIBLE_DEVICES 会被忽略，
+            // 必须用 -1；Vulkan 用 GGML_VK_VISIBLE_DEVICES 空串（GGML_DISABLE_VULKAN 对 rpc-server 无效）。
             cmd.env("GGML_DISABLE_VULKAN", "1");
-            cmd.env("CUDA_VISIBLE_DEVICES", "");
+            cmd.env("CUDA_VISIBLE_DEVICES", "-1");
+            cmd.env("GGML_VK_VISIBLE_DEVICES", "");
             self.push_log("[后端] CPU 计算模式：已禁用 Vulkan/CUDA".into());
         } else {
             let devices = self.devices();
@@ -202,6 +210,7 @@ impl RpcRunner {
             match choice.backend.as_deref() {
                 Some("CUDA") => {
                     cmd.env("GGML_DISABLE_VULKAN", "1");
+                    cmd.env("GGML_VK_VISIBLE_DEVICES", "");
                     if let Some(d) = &picked {
                         cmd.env("CUDA_VISIBLE_DEVICES", d.index.to_string());
                         applied = Some(("CUDA".into(), d.index));
@@ -217,7 +226,7 @@ impl RpcRunner {
                     );
                 }
                 Some("Vulkan") => {
-                    cmd.env("CUDA_VISIBLE_DEVICES", "");
+                    cmd.env("CUDA_VISIBLE_DEVICES", "-1");
                     if let Some(d) = &picked {
                         cmd.env("GGML_VK_VISIBLE_DEVICES", d.index.to_string());
                         applied = Some(("Vulkan".into(), d.index));
@@ -234,7 +243,8 @@ impl RpcRunner {
                 }
                 Some("CPU") => {
                     cmd.env("GGML_DISABLE_VULKAN", "1");
-                    cmd.env("CUDA_VISIBLE_DEVICES", "");
+                    cmd.env("CUDA_VISIBLE_DEVICES", "-1");
+                    cmd.env("GGML_VK_VISIBLE_DEVICES", "");
                     self.push_log("[设备] 已固定 CPU 后端".into());
                 }
                 _ => {
@@ -245,9 +255,11 @@ impl RpcRunner {
                         .map(|n| n.to_lowercase().contains("nvidia"))
                         .unwrap_or(false);
                     if has_nvidia {
+                        // rpc-server 不认 GGML_DISABLE_VULKAN，用空的可见列表隐藏 Vulkan
                         cmd.env("GGML_DISABLE_VULKAN", "1");
+                        cmd.env("GGML_VK_VISIBLE_DEVICES", "");
                         self.push_log(
-                            "[后端] 检测到 NVIDIA GPU，自动模式优先 CUDA（已禁用 Vulkan）".into(),
+                            "[后端] 检测到 NVIDIA GPU，自动模式优先 CUDA（已隐藏 Vulkan）".into(),
                         );
                     }
                 }

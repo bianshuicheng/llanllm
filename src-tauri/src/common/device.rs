@@ -566,6 +566,26 @@ mod tests {
         assert_eq!(devs[1].index, 1);
     }
 
+    /// 真实 rpc-server 启动日志（b12318，CUDA + Vulkan 双后端）
+    #[test]
+    fn parse_rpc_server_devices_block() {
+        let text = "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 8123 MiB):
+  Device 0: NVIDIA GeForce RTX 5070 Laptop GPU, compute capability 12.0, VMM: yes, VRAM: 8123 MiB
+ggml_vulkan: Found 2 Vulkan devices:
+  Devices:
+  CUDA0: NVIDIA GeForce RTX 5070 Laptop GPU (8123 MiB, 7013 MiB free)
+  Vulkan0: NVIDIA GeForce RTX 5070 Laptop GPU (7891 MiB, 7013 MiB free)
+  Vulkan1: AMD Radeon(TM) 610M (32221 MiB, 30610 MiB free)
+  transport      : TCP
+";
+        let devs = parse_list_devices(text);
+        assert_eq!(devs.len(), 3);
+        assert_eq!(devs[0].backend, "CUDA");
+        assert_eq!(devs[0].name, "NVIDIA GeForce RTX 5070 Laptop GPU");
+        assert_eq!(devs[2].name, "AMD Radeon(TM) 610M");
+        assert_eq!(devs[2].vram_free_mb, Some(30610));
+    }
+
     #[test]
     fn parse_none_sample() {
         assert!(parse_list_devices(none_sample()).is_empty());

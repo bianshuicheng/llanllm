@@ -81,12 +81,18 @@ pub fn start_llama(app: AppHandle, state: Arc<AppState>, params: StartParams) ->
     cmd.arg("--ctx-size").arg(params.ctx_size.to_string());
     cmd.arg("--host").arg("0.0.0.0");
     cmd.arg("--port").arg(params.port.to_string());
+    // 4 = DEBUG：后端设备枚举、每层分配、显存/计算缓冲明细都在这层，
+    // 是「后端证据」「错误归因」和自动调参日志回放的真实数据来源。
+    cmd.arg("-lv").arg("4");
 
     match mode {
         crate::common::compute_mode::ComputeMode::Cpu => {
             // 变量名来自 ggml-backend-reg.cpp：GGML_DISABLE_VULKAN（不是 GGML_VK_DISABLE）
+            // 实测（b12318）：CUDA_VISIBLE_DEVICES 空串会被忽略，必须用 -1 隐藏；
+            // Vulkan 用 GGML_VK_VISIBLE_DEVICES 空串隐藏（GGML_DISABLE_VULKAN 对 rpc-server 无效）。
             cmd.env("GGML_DISABLE_VULKAN", "1");
-            cmd.env("CUDA_VISIBLE_DEVICES", "");
+            cmd.env("CUDA_VISIBLE_DEVICES", "-1");
+            cmd.env("GGML_VK_VISIBLE_DEVICES", "");
             if cpu_with_rpc {
                 // 不使用 --device none：否则 RPC 设备也会被排除
                 push_log(
@@ -112,6 +118,7 @@ pub fn start_llama(app: AppHandle, state: Arc<AppState>, params: StartParams) ->
                     .collect();
                 if low.starts_with("cuda") {
                     cmd.env("GGML_DISABLE_VULKAN", "1");
+                    cmd.env("GGML_VK_VISIBLE_DEVICES", "");
                     if !idx.is_empty() {
                         cmd.env("CUDA_VISIBLE_DEVICES", &idx);
                     }
@@ -121,7 +128,8 @@ pub fn start_llama(app: AppHandle, state: Arc<AppState>, params: StartParams) ->
                         format!("[后端] 本机锁定 CUDA 设备 {dev}（已禁用 Vulkan，保留 RPC）"),
                     );
                 } else if low.starts_with("vulkan") {
-                    cmd.env("CUDA_VISIBLE_DEVICES", "");
+                    // -1 才会真正隐藏 CUDA（空串被忽略）
+                    cmd.env("CUDA_VISIBLE_DEVICES", "-1");
                     if !idx.is_empty() {
                         cmd.env("GGML_VK_VISIBLE_DEVICES", &idx);
                     }
@@ -315,6 +323,21 @@ pub fn start_llama(app: AppHandle, state: Arc<AppState>, params: StartParams) ->
             .and_then(|p| p.resolved_adapter.clone())
             .map(|a| a.kind() == "integrated")
             .unwrap_or_else(|| crate::common::sysinfo::gpu_info().is_integrated());
+        // 用户选择 Vulkan/CPU 时我们会用 CUDA_VISIBLE_DEVICES=-1 主动隐藏 CUDA，
+        // 此时日志里的 "no CUDA-capable device is detected" 是预期行为，不能当成故障。
+        let requested = exited_params
+            .as_ref()
+            .map(|p| p.requested.to_lowercase())
+            .unwrap_or_default();
+        let intentionally_no_cuda = !requested.contains("cuda")
+            && (requested.contains("vulkan") || requested.contains("cpu"));
+        let logs: Vec<String> = if intentionally_no_cuda {
+            logs.into_iter()
+                .filter(|l| !l.to_lowercase().contains("no cuda-capable device is detected"))
+                .collect()
+        } else {
+            logs
+        };
         let diag = crate::common::diag::classify(&logs, integrated);
         if let Some(f) = &diag {
             push_log(

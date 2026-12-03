@@ -381,45 +381,81 @@ impl AppState {
 
     /// 后端证据三态：请求 / 已初始化 / 本次分配（来自真实启动日志）
     pub(crate) fn evidence_from(logs: &[String], params: Option<&StartParams>) -> BackendEvidence {
+        // 真实 b12318 日志（-lv 4）：
+        //   device_info: / - CUDA0 : NVIDIA ...
+        //   llama_prepare_model_devices: using device CUDA0 (NVIDIA ...)
+        //   load_tensors: offloaded 43/43 layers to GPU
+        //   llama_kv_cache: CUDA0 KV buffer size = ...
+        // 旧版本还有 load_backend: loaded CUDA backend / ggml_cuda: found N CUDA devices。
+        fn device_token(low: &str, marker: &str) -> Option<String> {
+            let pos = low.find(marker)?;
+            let rest = &low[pos + marker.len()..];
+            let tok: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            for b in ["cuda", "vulkan", "sycl"] {
+                if tok.starts_with(b) {
+                    return Some(format!("{}{}", b.to_uppercase(), &tok[b.len()..]));
+                }
+            }
+            None
+        }
+
         let mut initialized: Option<String> = None;
         let mut assignment: Option<String> = None;
         for line in logs {
             let low = line.to_lowercase();
             if initialized.is_none() {
-                if low.contains("load_backend: loaded cuda backend") || low.contains("found") && low.contains("cuda devices") {
+                // 「本次实际使用」优先，其次设备枚举/后端加载
+                if low.contains("using device cuda") || low.contains("- cuda0") {
                     initialized = Some("CUDA".into());
-                } else if low.contains("load_backend: loaded vulkan backend") || low.contains("ggml_vulkan: found") {
+                } else if low.contains("using device vulkan") || low.contains("- vulkan0") {
+                    initialized = Some("Vulkan".into());
+                } else if low.contains("load_backend: loaded cuda backend")
+                    || (low.contains("found") && low.contains("cuda devices"))
+                {
+                    initialized = Some("CUDA".into());
+                } else if low.contains("load_backend: loaded vulkan backend")
+                    || low.contains("ggml_vulkan: found")
+                    || low.contains("ggml_vulkan: 0 =")
+                {
                     initialized = Some("Vulkan".into());
                 }
             }
-            if assignment.is_none() && low.contains("assigned to device") {
-                for b in ["cuda", "vulkan"] {
-                    if let Some(pos) = low.find(b) {
-                        let digits: String = low[pos + b.len()..]
-                            .chars()
-                            .take_while(|c| c.is_ascii_digit())
-                            .collect();
-                        if !digits.is_empty() {
-                            assignment = Some(format!("{}{}", b.to_uppercase(), digits));
+            if assignment.is_none() {
+                if let Some(t) = device_token(&low, "using device ") {
+                    assignment = Some(t);
+                } else if let Some(t) = device_token(&low, "assigned to device ") {
+                    assignment = Some(t);
+                } else if low.contains("buffer size =") {
+                    // 兜底：load_tensors / llama_kv_cache / sched_reserve 行里的设备名
+                    'outer: for b in ["cuda", "vulkan"] {
+                        for idx in ["0", "1", "2", "3"] {
+                            if low.contains(&format!("{b}{idx}")) {
+                                assignment = Some(format!("{}{}", b.to_uppercase(), idx));
+                                break 'outer;
+                            }
                         }
                     }
                 }
             }
         }
         let requested = params.map(|p| p.requested.clone());
-        let note = match (&requested, &initialized, params) {
-            (_, None, Some(p)) if p.device_name.is_some() => Some(
-                "日志中未出现后端初始化证据（可能尚未加载完成，或后端未启用）".into(),
-            ),
-            (Some(_), Some(_), _) => None,
-            _ => None,
-        };
-        let mut note = note;
+        let mut note = None;
         if let (Some(req), Some(init)) = (&requested, &initialized) {
-            if req.to_lowercase().contains(&init.to_lowercase()) == false
-                && (req.contains("CUDA") || req.contains("Vulkan"))
-            {
+            let rl = req.to_lowercase();
+            if (rl.contains("cuda") || rl.contains("vulkan")) && !rl.contains(&init.to_lowercase()) {
                 note = Some(format!("请求 {req}，实际初始化 {init}"));
+            }
+        }
+        if note.is_none() {
+            if let (Some(p), None) = (params, &initialized) {
+                if p.device_name.is_some() {
+                    note = Some(
+                        "日志中尚未出现后端初始化证据（-lv 4 的设备枚举行）；若已可对话请以「本次分配」为准".into(),
+                    );
+                }
             }
         }
         BackendEvidence { requested, initialized, assignment, note }
@@ -475,5 +511,61 @@ impl AppState {
 
     pub fn node_row(&self, node_id: &str) -> Option<NodeRow> {
         self.db.list_nodes().into_iter().find(|n| n.id == node_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::device::DeviceChoice;
+
+    fn params(requested: &str) -> StartParams {
+        StartParams {
+            model_path: "m.gguf".into(),
+            model_name: "m".into(),
+            model_size: 1,
+            ctx_size: 4096,
+            ngl: 99,
+            port: 8080,
+            rpc_targets: vec![],
+            start_nodes: vec![],
+            compute_mode: 0,
+            mcp_config_path: None,
+            device_name: Some("CUDA0".into()),
+            device_choice: DeviceChoice::auto(),
+            requested: requested.into(),
+            resolved_adapter: None,
+            resolved_backend: Some("CUDA".into()),
+            auto_adapt: true,
+            lock_ctx: false,
+            lock_ngl: false,
+            scope: String::new(),
+        }
+    }
+
+    /// 真实 b12318 -lv 4 日志：三态证据必须能识别 CUDA 与实际分配设备
+    #[test]
+    fn evidence_from_real_cuda_log() {
+        let lines: Vec<String> = vec![
+            "0.00.296 I cmn  common_param: device_info:".into(),
+            "0.00.361 I cmn  common_param:   - CUDA0   : NVIDIA GeForce RTX 5070 Laptop GPU (8123 MiB, 7013 MiB free)".into(),
+            "0.00.972 I llama_prepare_model_devices: using device CUDA0 (NVIDIA GeForce RTX 5070 Laptop GPU) (0000:01:00.0) - 7013 MiB free".into(),
+            "0.01.681 I load_tensors: offloaded 43/43 layers to GPU".into(),
+        ];
+        let e = AppState::evidence_from(&lines, Some(&params("自动：NVIDIA GeForce RTX 5070 Laptop GPU（CUDA0）")));
+        assert_eq!(e.initialized.as_deref(), Some("CUDA"));
+        assert_eq!(e.assignment.as_deref(), Some("CUDA0"));
+        assert!(e.note.is_none());
+    }
+
+    #[test]
+    fn evidence_detects_requested_vs_actual_mismatch() {
+        let lines: Vec<String> = vec![
+            "0.00.361 I cmn  common_param:   - Vulkan0   : AMD Radeon(TM) 610M (32221 MiB, 30610 MiB free)".into(),
+            "0.00.972 I llama_prepare_model_devices: using device Vulkan0 (AMD Radeon(TM) 610M)".into(),
+        ];
+        let e = AppState::evidence_from(&lines, Some(&params("手动：NVIDIA RTX（CUDA0）")));
+        assert_eq!(e.initialized.as_deref(), Some("Vulkan"));
+        assert!(e.note.unwrap().contains("实际初始化 Vulkan"));
     }
 }
