@@ -79,11 +79,27 @@ fn installer_hook_writes_config() {
     assert_eq!(parsed, cfg, "config.json 内容与注入配置不一致");
     let ip_file = std::fs::read_to_string(inst_dir.join("config-ip.txt")).expect("config-ip.txt");
     assert_eq!(ip_file.trim(), "192.168.1.99");
-    // 运行时精简校验：rpc-server 在位、llama-server 不应存在
-    assert!(inst_dir.join("runtime").join("ggml-rpc-server.exe").exists());
-    assert!(!inst_dir.join("runtime").join("llama-server.exe").exists());
+    // 运行时精简校验：rpc-server 在位；llama-server 仅用于 CUDA 组件试加载探测
+    let rt = inst_dir.join("runtime");
+    assert!(rt.join("ggml-rpc-server.exe").exists());
+    assert!(rt.join("llama-server.exe").exists());
+    assert!(rt.join("cuda-manifest.json").exists());
+    // 基础安装包零 CUDA：不允许携带任何 CUDA 专属 DLL
+    for bad in ["ggml-cuda.dll", "cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll"] {
+        assert!(!rt.join(bad).exists(), "基础被控安装包不应包含 {bad}");
+    }
+    // 无 CUDA 组件时基础运行时仍可枚举设备（CI 无 GPU → (none)，退出码 0）
+    let probe = Command::new(rt.join("llama-server.exe"))
+        .arg("--list-devices")
+        .output()
+        .expect("运行基础运行时探测");
+    assert!(
+        probe.status.success(),
+        "基础运行时 --list-devices 失败：{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
     // VC 运行库随包
-    assert!(inst_dir.join("runtime").join("vcruntime140.dll").exists());
+    assert!(rt.join("vcruntime140.dll").exists());
 
     // 4) 清理：静默卸载（PREUNINSTALL 钩子应删掉 config.json）。
     // NSIS 卸载器 /S 会重启自身（Au_.exe）并让父进程立即返回——删除是异步完成的，

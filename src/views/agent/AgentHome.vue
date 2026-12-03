@@ -421,6 +421,25 @@ onUnmounted(() => {
           </el-select>
           <span class="hint">保存物理显卡指纹，重排不串卡；更改后自动重启 rpc-server</span>
         </div>
+        <div
+          v-if="st.cuda"
+          style="margin-top: 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap"
+        >
+          <span class="hint">CUDA 组件（由主控统一管理）</span>
+          <el-tag size="small" :type="st.cuda.installed ? 'success' : 'info'">
+            {{ st.cuda.installed ? "组件已安装" : "组件未安装" }}
+          </el-tag>
+          <el-tag size="small" :type="st.cuda.download_allowed ? 'success' : 'info'">
+            {{ st.cuda.download_allowed ? "已授权下载" : "未授权下载" }}
+          </el-tag>
+          <el-tag size="small" :type="st.cuda.driver_present ? 'success' : 'warning'">
+            {{ st.cuda.driver_present ? "驱动可用" : "驱动未检测到" }}
+          </el-tag>
+          <el-tag size="small" :type="st.cuda.actual_cuda ? 'success' : 'info'">
+            {{ st.cuda.actual_cuda ? "本次使用 CUDA" : "当前 CPU/Vulkan" }}
+          </el-tag>
+        </div>
+        <p v-if="st.cuda?.note" class="hint" style="margin-top: 6px">{{ st.cuda.note }}</p>
         <el-alert
           v-if="st.device_choice?.pending_reason"
           type="warning"

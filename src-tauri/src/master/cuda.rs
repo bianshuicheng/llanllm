@@ -163,16 +163,19 @@ impl CudaManager {
             return Err("未检测到 NVIDIA 显卡，不需要下载 CUDA 组件（CPU/Vulkan 可正常使用）".into());
         }
         let pkg = comp.package_path(&manifest);
-        let need = if pkg.exists() { 0 } else { manifest.size + 64 * 1024 * 1024 };
-        if need > 0 {
-            let free = free_space(&crate::common::paths::data_dir());
-            if free < need {
-                return Err(format!(
-                    "磁盘空间不足：需要约 {} MB，可用 {} MB",
-                    need / 1048576,
-                    free / 1048576
-                ));
-            }
+        // 需要：下载包 + 解压 staging + 写入 runtime 的峰值空间
+        let need = if pkg.exists() {
+            manifest.install_bytes * 2 + 128 * 1024 * 1024
+        } else {
+            manifest.size + manifest.install_bytes * 2 + 128 * 1024 * 1024
+        };
+        let free = free_space(&crate::common::paths::data_dir());
+        if free < need {
+            return Err(format!(
+                "磁盘空间不足：下载+安装预计需要约 {} MB，可用 {} MB。可清理缓存后重试。",
+                need / 1048576,
+                free / 1048576
+            ));
         }
         let flag = Arc::new(AtomicBool::new(false));
         *self.cancel.lock().unwrap() = Some(flag.clone());
@@ -312,6 +315,13 @@ impl CudaManager {
         let pkg = comp.package_path(&manifest);
         if !pkg.exists() {
             return Err("组件包尚未下载，请先点击「下载并安装」".into());
+        }
+        let need = manifest.install_bytes * 2 + 128 * 1024 * 1024;
+        if free_space(&crate::common::paths::data_dir()) < need {
+            return Err(format!(
+                "磁盘空间不足：安装需要约 {} MB，请清理空间后重试",
+                need / 1048576
+            ));
         }
         let runtime = comp.runtime_dir.clone();
         let probe = move || {

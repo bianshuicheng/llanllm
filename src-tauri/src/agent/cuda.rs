@@ -175,6 +175,20 @@ impl AgentCuda {
         if crate::common::cuda_component::nvidia_device_name().is_none() {
             return Err("本机未检测到 NVIDIA 显卡，不需要 CUDA 组件".into());
         }
+        let pkg = comp.package_path(&manifest);
+        let need = if pkg.exists() {
+            manifest.install_bytes * 2 + 128 * 1024 * 1024
+        } else {
+            manifest.size + manifest.install_bytes * 2 + 128 * 1024 * 1024
+        };
+        let free = free_space(&crate::common::paths::data_dir());
+        if free < need {
+            return Err(format!(
+                "节点磁盘空间不足：下载+安装预计需要约 {} MB，可用 {} MB",
+                need / 1048576,
+                free / 1048576
+            ));
+        }
         let flag = Arc::new(AtomicBool::new(false));
         *self.cancel.lock().unwrap() = Some(flag.clone());
         {
@@ -298,6 +312,13 @@ impl AgentCuda {
         if !pkg.exists() {
             return Err("组件包不存在，请先让节点下载或由主控转发".into());
         }
+        let need = manifest.install_bytes * 2 + 128 * 1024 * 1024;
+        if free_space(&crate::common::paths::data_dir()) < need {
+            return Err(format!(
+                "节点磁盘空间不足：安装需要约 {} MB，请清理后重试",
+                need / 1048576
+            ));
+        }
         let runtime = comp.runtime_dir.clone();
         let probe = move || {
             let r = probe_runtime(&runtime)?;
@@ -358,7 +379,9 @@ impl AgentCuda {
             let _ = std::fs::remove_file(&part);
             offset = 0;
         }
-        let need = manifest.size.saturating_sub(offset) + 64 * 1024 * 1024;
+        let need = manifest.size.saturating_sub(offset)
+            + manifest.install_bytes * 2
+            + 128 * 1024 * 1024;
         let free = free_space(&crate::common::paths::data_dir());
         if free < need {
             return Err(format!(
