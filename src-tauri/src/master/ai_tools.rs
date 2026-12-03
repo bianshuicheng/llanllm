@@ -88,7 +88,7 @@ pub async fn ai_connection_info(state: State<'_, Arc<AppState>>) -> Result<Value
         "url": format!("http://127.0.0.1:{}/v1", status.port),
         "local_only": true,
     }));
-    for ip in local_ip_list() {
+    for ip in crate::common::sysinfo::local_ips() {
         base_urls.push(json!({
             "label": format!("局域网 {ip}（其他电脑使用）"),
             "url": format!("http://{ip}:{}/v1", status.port),
