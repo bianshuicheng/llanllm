@@ -289,14 +289,6 @@ impl AgentState {
         }
     }
 
-    /// 主控存在应答到达：记录 master_id → (ip, ctl_port)
-    pub fn note_presence(&self, master_id: &str, ip: &str, port: u16) {
-        self.discovered
-            .lock()
-            .unwrap()
-            .insert(master_id.to_string(), (ip.to_string(), port));
-    }
-
     /// 安装包注入的主控地址（未配对时的优先候选）
     pub fn set_addr_hint(&self, ip: &str, port: u16) {
         let ip = ip.trim();
@@ -337,7 +329,7 @@ impl AgentState {
         let _ = self.db.set_setting("manual_master_port", "");
         self.clear_addr_hint();
         self.conn_failures.lock().unwrap().clear();
-        self.conn_log("已清除手动主控地址，恢复广播发现".into());
+        self.conn_log("已清除手动主控地址，恢复广播发现");
     }
 
     /// 主控存在应答到达：记录 master_id → (ip, ctl_port)

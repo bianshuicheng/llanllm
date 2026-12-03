@@ -71,8 +71,7 @@ pub async fn run_ctl_client(state: Arc<AgentState>) {
                         if last_no_cred_log.elapsed() >= Duration::from_secs(30) {
                             last_no_cred_log = Instant::now();
                             state.conn_log(
-                                "未配对且没有可用凭证：请输入主控 PIN，或使用主控导出的被控端安装包"
-                                    .into(),
+                                "未配对且没有可用凭证：请输入主控 PIN，或使用主控导出的被控端安装包",
                             );
                         }
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -635,7 +634,7 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
                     });
                     CtlResponse::ok(id, serde_json::json!({"choice": choice}))
                 }
-                (None, _) => {
+                (None, Some(_)) | (None, None) => {
                     // 旧协议只有 Vulkan 索引（-1=自动）
                     let idx = index_i64.unwrap_or(-1);
                     state.set_gpu_device(idx);
@@ -660,7 +659,6 @@ async fn dispatch(state: &Arc<AgentState>, req: &CtlRequest) -> CtlResponse {
                     });
                     CtlResponse::ok(id, serde_json::json!({"applied": idx}))
                 }
-                _ => CtlResponse::err(id, 400, "缺少 backend/index"),
             }
         }
         "device.auto" => {

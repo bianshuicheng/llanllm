@@ -26,7 +26,7 @@ pub async fn run_heartbeat(state: Arc<AgentState>) {
         }
     };
     if sock.set_broadcast(true).is_err() {
-        state.conn_log("设置 UDP 广播失败（可能被系统策略阻止）".into());
+        state.conn_log("设置 UDP 广播失败（可能被系统策略阻止）");
     }
 
     let ctl_port = crate::common::protocol::CONTROL_PORT;

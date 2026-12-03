@@ -294,7 +294,8 @@ pub fn clear_agent_master_addr(state: State<'_, Arc<AgentState>>) -> String {
 
 #[tauri::command]
 pub fn open_agent_log_dir(state: State<'_, Arc<AgentState>>) -> Result<(), String> {
-    let p = std::path::Path::new(&state.conn_log_path());
+    let log_path = state.conn_log_path();
+    let p = std::path::Path::new(&log_path);
     let dir = p.parent().unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
     #[cfg(windows)]
