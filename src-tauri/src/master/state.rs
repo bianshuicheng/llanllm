@@ -402,42 +402,57 @@ impl AppState {
             None
         }
 
-        let mut initialized: Option<String> = None;
+        // 先找「本次实际分配」：它最能说明真正在算的设备。
         let mut assignment: Option<String> = None;
         for line in logs {
             let low = line.to_lowercase();
-            if initialized.is_none() {
-                // 「本次实际使用」优先，其次设备枚举/后端加载
-                if low.contains("using device cuda") || low.contains("- cuda0") {
-                    initialized = Some("CUDA".into());
-                } else if low.contains("using device vulkan") || low.contains("- vulkan0") {
-                    initialized = Some("Vulkan".into());
-                } else if low.contains("load_backend: loaded cuda backend")
+            if assignment.is_some() {
+                break;
+            }
+            if let Some(t) = device_token(&low, "using device ") {
+                assignment = Some(t);
+            } else if let Some(t) = device_token(&low, "assigned to device ") {
+                assignment = Some(t);
+            } else if low.contains("buffer size =") {
+                // 兜底：load_tensors / llama_kv_cache / sched_reserve 行里的设备名
+                'outer: for b in ["cuda", "vulkan"] {
+                    for idx in ["0", "1", "2", "3"] {
+                        if low.contains(&format!("{b}{idx}")) {
+                            assignment = Some(format!("{}{}", b.to_uppercase(), idx));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        // 有实际分配设备时直接由它推导初始化后端；否则才看枚举/后端加载行。
+        let mut initialized: Option<String> = None;
+        if let Some(a) = &assignment {
+            if a.starts_with("CUDA") {
+                initialized = Some("CUDA".into());
+            } else if a.starts_with("Vulkan") {
+                initialized = Some("Vulkan".into());
+            }
+        }
+        if initialized.is_none() {
+            for line in logs {
+                let low = line.to_lowercase();
+                if low.contains("using device cuda")
+                    || low.contains("- cuda0")
+                    || low.contains("load_backend: loaded cuda backend")
                     || (low.contains("found") && low.contains("cuda devices"))
                 {
                     initialized = Some("CUDA".into());
-                } else if low.contains("load_backend: loaded vulkan backend")
+                    break;
+                }
+                if low.contains("using device vulkan")
+                    || low.contains("- vulkan0")
+                    || low.contains("load_backend: loaded vulkan backend")
                     || low.contains("ggml_vulkan: found")
                     || low.contains("ggml_vulkan: 0 =")
                 {
                     initialized = Some("Vulkan".into());
-                }
-            }
-            if assignment.is_none() {
-                if let Some(t) = device_token(&low, "using device ") {
-                    assignment = Some(t);
-                } else if let Some(t) = device_token(&low, "assigned to device ") {
-                    assignment = Some(t);
-                } else if low.contains("buffer size =") {
-                    // 兜底：load_tensors / llama_kv_cache / sched_reserve 行里的设备名
-                    'outer: for b in ["cuda", "vulkan"] {
-                        for idx in ["0", "1", "2", "3"] {
-                            if low.contains(&format!("{b}{idx}")) {
-                                assignment = Some(format!("{}{}", b.to_uppercase(), idx));
-                                break 'outer;
-                            }
-                        }
-                    }
+                    break;
                 }
             }
         }
