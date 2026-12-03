@@ -13,15 +13,46 @@
 
 | 验收项 | 实现 | 测试证据 | 状态 |
 |---|---|---|---|
-| 物理适配器指纹（LUID/厂商/设备号） | `sysinfo::dxgi_gpus` 新增 `luid/vendor_id/device_id` | 编译期 + 真实机器 DXGI 枚举代码 | [待验证] |
-| 后端设备枚举（CUDA/Vulkan/SYCL/CPU） | `device::parse_list_devices` 合并 stdout/stderr | `parse_real_vulkan_list_devices`、`parse_none_sample` | [日志回放] |
+| 物理适配器指纹（LUID/厂商/设备号） | `sysinfo::dxgi_gpus` 新增 `luid/vendor_id/device_id` | 用户机器 DXGI 枚举（RTX 5070 Laptop + AMD 610M） | [真实硬件] |
+| 后端设备枚举（CUDA/Vulkan/SYCL/CPU） | `device::parse_list_devices` 合并 stdout/stderr | 真实输出：`CUDA0 / Vulkan0 / Vulkan1`（见下）；`parse_real_vulkan_list_devices`、`parse_rpc_server_devices_block` | [真实硬件] + [日志回放] |
 | 被控 rpc-server 日志枚举 | `parse_vulkan_log_devices` / `parse_cuda_log_devices` | `parse_cuda_log_lines`、`parse_agent_vulkan_log` | [日志回放] |
 | 物理 ↔ 后端关联 | `match_adapter`：名称归一化；同名双卡按显存 10% 容差 | `duplicate_names_disambiguated_by_vram` | [日志回放] |
 | 持久化选择跨重排 | `DeviceChoice { adapter, backend, pinned }`；`resolve_choice` | `pinned_survives_reorder` | [日志回放] |
 | 旧整数索引迁移 | `migrate_legacy_index`：仅单卡唯一匹配迁移 | `legacy_index_single_gpu_migrates`、`legacy_index_multi_gpu_pending` | [日志回放] |
 | 自动择优 | `rank_candidates`：资源足够 > 独显 > CUDA | `auto_prefers_dedicated_when_enough`、`auto_uses_igpu_when_dgpu_insufficient`、`auto_reuses_last_success` | [日志回放] |
-| 主控 `--device` + 禁另一后端 | `llama.rs` 启动参数；CPU 用 `--device none` | 编译期 + 启动日志断言（下方） | [待验证] |
-| 被控环境变量选择 | `rpc_runner.rs`：CUDA→`CUDA_VISIBLE_DEVICES`；Vulkan→`GGML_VK_VISIBLE_DEVICES` | 编译期 | [待验证] |
+| 主控本机设备锁定 | 环境变量（保留 RPC 设备）：CUDA→`CUDA_VISIBLE_DEVICES=N` + 隐藏 Vulkan；Vulkan→`CUDA_VISIBLE_DEVICES=-1` + `GGML_VK_VISIBLE_DEVICES=N`；CPU 用 `--device none`（无节点时） | 真实 CUDA 启动：43/43 层上 GPU（下方） | [真实硬件] |
+| 被控环境变量选择 | `rpc_runner.rs` 同上；CPU 隐藏两个后端 | 真实 rpc-server 设备列表：CUDA only / Vulkan only（下方） | [真实硬件] |
+
+### 真实硬件验证（用户机器：RTX 5070 Laptop 8GB + AMD Radeon 610M 核显）
+
+完整运行时的设备枚举（CUDA 运行库补齐后）：
+
+```text
+Available devices:
+  CUDA0: NVIDIA GeForce RTX 5070 Laptop GPU (8123 MiB, 7013 MiB free)
+  Vulkan0: NVIDIA GeForce RTX 5070 Laptop GPU (7891 MiB, 7013 MiB free)
+  Vulkan1: AMD Radeon(TM) 610M (32221 MiB, 30610 MiB free)
+```
+
+CUDA 端到端冒烟（`gemma-4-E4B-it-Q4_K_M` 4.97GB，`-ngl 99`，`GGML_DISABLE_VULKAN=1`）：
+
+- `/health` = 200；`nvidia-smi` 显存占用约 5.4GB（空闲约 0.4GB）
+- `-lv 4` 日志：`using device CUDA0`、`load_tensors: offloaded 43/43 layers to GPU`、
+  `CUDA0 model buffer size = 2868.05 MiB`
+- 生成速度 55.67 tok/s（8 tokens / 125.73ms）——CPU 不可能达到，确认 CUDA 实际生效
+
+被控 rpc-server 的设备/禁用机制实测（b12318，用户机器）：
+
+| 机制 | 结果 |
+|---|---|
+| `GGML_DISABLE_VULKAN=1` | llama-server 生效；**rpc-server 不生效**（仍加载 Vulkan） |
+| `CUDA_VISIBLE_DEVICES=`（空串） | 被忽略，CUDA 仍枚举 |
+| `CUDA_VISIBLE_DEVICES=-1` | CUDA 隐藏（日志出现一次 `no CUDA-capable device is detected`） |
+| `GGML_VK_VISIBLE_DEVICES=`（空串） | Vulkan 全部隐藏（`Found 0 Vulkan devices`） |
+| `GGML_VK_VISIBLE_DEVICES=1` | 只保留第二张 Vulkan 卡，索引重排为 Vulkan0 |
+
+代码已按实测结果调整；主控在用户选择 Vulkan/CPU 时会过滤掉那条「主动禁用 CUDA」的
+预期错误，避免误判为后端初始化失败。
 
 ### 已知限制
 
@@ -87,21 +118,26 @@ cargo test --manifest-path src-tauri/Cargo.toml --features master --test exporte
 
 | 项 | 内容 | 状态 |
 |---|---|---|
-| 根因 | `ggml-cuda.dll` 动态导入 `cublas64_13.dll` / `cublasLt64_13.dll`，cuda-13.5 包不含 | [真实运行时文件]（DLL 导入表检查；用户机器 `--list-devices` 输出 `(none)`） |
-| 修复 | CI 下载 cudart-13.5 包并复制两个 DLL 到主控/被控运行时 | [待验证]（CI 首次构建） |
-| 冒烟 | `llama-server --version` + `--list-devices` 退出码 0 | [待验证] |
-| 体积 | cublasLt 约 499MB（压缩 375MB）；预算 1900MB/1000MB | [待验证]（实际构建产物） |
+| 根因 | `ggml-cuda.dll` 动态导入 `cublas64_13.dll` / `cublasLt64_13.dll`，cuda-13.5 包不含 | [真实硬件]（补齐后同一机器枚举出 CUDA0） |
+| 修复 | CI 下载 cudart-13.5 包并复制两个 DLL 到主控/被控运行时 | 本地按同一文件布局验证 CUDA 可用；CI 打包 [待验证] |
+| 冒烟 | 本地 `--list-devices` 显示 CUDA0；真实模型 43/43 层上 GPU | [真实硬件] |
+| 体积 | cublasLt 约 499MB（压缩 375MB）；预算 1900MB/1000MB | [待验证]（发布构建产物） |
 
 ## 6. CI 构建
 
 ### 单元测试 / 前端构建（已通过）
 
 - 工作流：`.github/workflows/ci.yml`（push main / PR / 手动）
-- 运行：[47054800321](https://github.com/bianshuicheng/llanllm/actions/runs/47054800321)
-- 提交：`fe3cb2d`
-- 结果：`master` 64 passed / `agent` 58 passed / 0 failed；`vite build` 成功。
-- 说明：第一轮 CI（`4398806`）暴露 3 个编译错误与 4 个逻辑错误，
-  已修复并复跑通过（进度舍入、GGUF KV 解析、同名双卡 LUID 匹配、核显回退说明）。
+- 运行：[47057036161](https://github.com/bianshuicheng/llanllm/actions/runs/47057036161)
+- 提交：`cc16933`
+- 结果：`master` 69 passed / `agent` 61 passed / 0 failed；`vite build` 成功。
+- 说明：CI 迭代暴露并修复：
+  1. `device.rs` 引用克隆、`gguf.rs` match 分支类型不一致（编译错误）；
+  2. 进度 99.999 被格式化成 100.00；GGUF KV 多读了一个字符串；
+  3. 同名双卡需按 LUID 匹配，不能只比名称；
+  4. 设备名含 `(R)/(TM)` 时显存括号必须用 `rfind`（否则 AMD 610M 的 32GB 被解析成 610M）；
+  5. 真实 `-lv 4` 日志与旧日志格式不同，证据解析已按实测行补充；
+  6. rpc-server 不认 `GGML_DISABLE_VULKAN`，已改用实测有效的可见列表机制。
 
 - [x] `cargo test`（master + agent）通过
 - [x] 前端 `vite build` 通过
