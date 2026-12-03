@@ -208,7 +208,7 @@ pub async fn ai_test_model_api(
         .json(&serde_json::json!({
             "model": chosen,
             "messages": [{"role": "user", "content": "请回复连接成功"}],
-            "max_tokens": 32,
+            "max_tokens": 128,
             "stream": false
         }))
         .send()
@@ -223,11 +223,21 @@ pub async fn ai_test_model_api(
         ));
     }
     let v: Value = resp.json().await.map_err(|e| format!("对话响应不是 JSON：{e}"))?;
-    let reply = v
+    let content = v
         .pointer("/choices/0/message/content")
         .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    let reasoning = v
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let reply = if !content.trim().is_empty() {
+        content.to_string()
+    } else if !reasoning.trim().is_empty() {
+        format!("（模型先输出了思考内容）{}", reasoning.chars().take(200).collect::<String>())
+    } else {
+        "（HTTP 2xx，但模型未返回文本；可能是思考模型或 max_tokens 太小）".to_string()
+    };
     Ok(json!({
         "ok": true,
         "probe_origin": "主控本机",

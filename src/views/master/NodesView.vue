@@ -327,16 +327,19 @@ function openDetail(n: NodeView) {
 const detailAutostart = ref<boolean | null>(null);
 const detailAutostartLoading = ref(false);
 
+let detailAutostartSeq = 0;
 async function loadDetailAutostart(n: NodeView) {
-  detailAutostart.value = null;
+  const id = n.id;
+  const seq = ++detailAutostartSeq;
   detailAutostartLoading.value = true;
   try {
-    const r = (await api.nodeRequest(n.id, "autostart.get", {})) as { enabled: boolean };
+    const r = (await api.nodeRequest(id, "autostart.get", {})) as { enabled: boolean };
+    if (detailId.value !== id || seq !== detailAutostartSeq) return;
     detailAutostart.value = r.enabled;
   } catch {
-    detailAutostart.value = null;
+    if (detailId.value === id && seq === detailAutostartSeq) detailAutostart.value = null;
   } finally {
-    detailAutostartLoading.value = false;
+    if (detailId.value === id && seq === detailAutostartSeq) detailAutostartLoading.value = false;
   }
 }
 

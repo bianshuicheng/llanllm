@@ -601,6 +601,7 @@ onMounted(async () => {
     refreshCuda();
     refreshAi();
   }).then((u) => unlisteners.push(u));
+  listenEvent("mcp-api-status", () => refreshAi()).then((u) => unlisteners.push(u));
   window.addEventListener("focus", onWinFocus);
   dark.value = localStorage.getItem("llanllm-dark") === "1";
   document.documentElement.classList.toggle("dark", dark.value);
